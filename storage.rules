@@ -1,0 +1,60 @@
+rules_version = '2';
+
+// VoidTalk Cloud Storage security rules.
+// Access to chat files follows chat membership in Firestore (cross-service
+// rules: on first deploy the Firebase CLI asks to let Storage read Firestore —
+// answer yes). The C++ backend (service account) is not subject to these rules.
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() { return request.auth != null; }
+
+    function chatDoc(chatId) {
+      return firestore.get(/databases/(default)/documents/chats/$(chatId));
+    }
+    function inChat(chatId) {
+      return signedIn() && request.auth.uid in chatDoc(chatId).data.participants;
+    }
+    function isGroupAdmin(chatId) {
+      return signedIn() && request.auth.uid in chatDoc(chatId).data.get('admins', []);
+    }
+    function isAppAdmin() {
+      let u = firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+      return signedIn() && (u.get('role', '') == 'admin' || u.get('type', '') == 'admin');
+    }
+    function isImage() { return request.resource.contentType.matches('image/.*'); }
+    function underMB(n) { return request.resource.size < n * 1024 * 1024; }
+
+    // Chat attachments & voice messages: chat participants only. New uploads
+    // must be ciphertext (encrypted in the browser before upload).
+    match /attachments/{chatId}/{fileName} {
+      allow read, delete: if inChat(chatId);
+      allow create: if inChat(chatId) && underMB(100)
+        && request.resource.contentType == 'application/octet-stream';
+      allow update: if false;
+    }
+
+    // Profile pictures: anyone signed in can view, only the owner can change
+    match /avatars/{userId}/{fileName} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == userId && isImage() && underMB(5);
+      allow delete: if signedIn() && request.auth.uid == userId;
+    }
+
+    // Group pictures: group admins
+    match /groupAvatars/{chatId} {
+      allow read: if signedIn();
+      allow create, update: if isGroupAdmin(chatId) && isImage() && underMB(5);
+      allow delete: if isGroupAdmin(chatId);
+    }
+
+    // Stories media: admins publish, everyone signed in views
+    match /stories/{fileName} {
+      allow read: if signedIn();
+      allow write: if isAppAdmin() && (request.resource == null || underMB(50));
+    }
+
+    // Everything else: denied
+  }
+}

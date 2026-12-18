@@ -1,0 +1,258 @@
+rules_version = '2';
+
+// VoidTalk Firestore security rules.
+//
+// Principle: deny by default. Every collection the app uses is listed below
+// with the smallest set of permissions the app needs. The C++ backend uses a
+// service account and is not subject to these rules.
+//
+// App admins: a user document with role == 'admin' (or legacy type == 'admin').
+// Users can NOT give themselves this role — set it in the Firebase console.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── Helpers ──────────────────────────────────────────────────────────────
+    function signedIn() { return request.auth != null; }
+    function me() { return request.auth.uid; }
+    function myUserPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+
+    function isAppAdmin() {
+      return signedIn() && exists(myUserPath()) && (
+        get(myUserPath()).data.get('role', '') == 'admin' ||
+        get(myUserPath()).data.get('type', '') == 'admin');
+    }
+
+    function notBanned() {
+      return !exists(myUserPath()) || get(myUserPath()).data.get('status', '') != 'banned';
+    }
+
+    function registrationOpen() {
+      let cfg = /databases/$(database)/documents/system/config;
+      return !exists(cfg) || get(cfg).data.get('registrationOpen', true) != false;
+    }
+
+    function changedKeys() {
+      return request.resource.data.diff(resource.data).affectedKeys();
+    }
+
+    // The list field only gained/lost the caller's own uid (e.g. mute/unmute).
+    function onlySelfToggled(field) {
+      let before = resource.data.get(field, []).toSet();
+      let after = request.resource.data.get(field, []).toSet();
+      return after.difference(before).union(before.difference(after)).hasOnly([me()]);
+    }
+
+    // ── Users ────────────────────────────────────────────────────────────────
+    // Profiles are readable by signed-in users (needed for search & public keys).
+    // Privileged fields can only be changed by an app admin.
+    match /users/{userId} {
+      allow read: if signedIn();
+
+      // New profiles only while registration is open (admin setting).
+      allow create: if signedIn() && me() == userId && registrationOpen()
+        && !request.resource.data.keys().hasAny(['role', 'type', 'status']);
+
+      // Admins may only ban/unban — never themselves or another admin.
+      allow update: if signedIn() && (
+        (me() == userId && !changedKeys().hasAny(['role', 'type', 'status', 'uid'])
+            // Public profile bio: short text only.
+            && (!('bio' in changedKeys()) || (request.resource.data.bio is string && request.resource.data.bio.size() <= 140)))
+        || (isAppAdmin() && userId != me()
+            && changedKeys().hasOnly(['status'])
+            && request.resource.data.status in ['active', 'banned']
+            && resource.data.get('role', '') != 'admin'
+            && resource.data.get('type', '') != 'admin')
+      );
+
+      allow delete: if false;
+
+      // Private data: owner only. Both documents hold only ciphertext:
+      //  keys    — the E2E key vault, sealed with a key derived from the user's
+      //            passphrase. A plaintext private key can never be written again.
+      //  starred — starred messages, sealed with the vault's personal key.
+      match /private/{docId} {
+        allow read, delete: if signedIn() && me() == userId;
+        allow create, update: if signedIn() && me() == userId
+          && (docId != 'keys' || request.resource.data.keys().hasOnly(['v', 'kdf', 'vault', 'updatedAt']))
+          && (docId != 'starred' || request.resource.data.keys().hasOnly(['v', 'data']));
+      }
+    }
+
+    // ── Chats ────────────────────────────────────────────────────────────────
+    match /chats/{chatId} {
+      function isParticipant() { return signedIn() && me() in resource.data.participants; }
+      function isGroup() { return resource.data.get('type', 'direct') == 'group'; }
+      function isGroupAdmin() { return me() in resource.data.get('admins', []); }
+
+      // The old plaintext group key may only be removed (it is migrated into the
+      // wrapped key version 0), never set or replaced.
+      function encryptionKeyOk() {
+        return !changedKeys().hasAny(['encryptionKey'])
+          || !request.resource.data.keys().hasAny(['encryptionKey']);
+      }
+
+      // Group key versions only move forward one step at a time, and only
+      // together with the wrapped key document for the new version.
+      function keyVersionOk() {
+        return !changedKeys().hasAny(['keyVersion'])
+          || (request.resource.data.keyVersion == resource.data.get('keyVersion', 0) + 1
+              && existsAfter(/databases/$(database)/documents/chats/$(chatId)/keys/$(string(request.resource.data.keyVersion))));
+      }
+
+      // Leaving a group: remove only yourself from participants/admins.
+      function isSelfLeave() {
+        return changedKeys().hasOnly(['participants', 'admins'])
+          && request.resource.data.participants.toSet()
+               == resource.data.participants.toSet().difference([me()].toSet())
+          && request.resource.data.get('admins', []).toSet()
+               == resource.data.get('admins', []).toSet().difference([me()].toSet());
+      }
+
+      allow read: if isParticipant();
+
+      allow create: if signedIn() && notBanned()
+        && me() in request.resource.data.participants
+        && !request.resource.data.keys().hasAny(['encryptionKey', 'keyVersion'])
+        && (
+          (request.resource.data.get('type', 'direct') == 'group'
+             && request.resource.data.admins == [me()])
+          || (request.resource.data.get('type', 'direct') != 'group'
+             && request.resource.data.participants.size() <= 2)
+        );
+
+      allow update: if isParticipant() && notBanned()
+        && !changedKeys().hasAny(['type'])
+        && encryptionKeyOk()
+        && keyVersionOk()
+        && (!changedKeys().hasAny(['mutedBy']) || onlySelfToggled('mutedBy'))
+        && (
+          // Things every participant does: send messages, read, mute, pin,
+          // rotate the group key
+          changedKeys().hasOnly(['lastMessage', 'lastMessageEncrypted', 'lastMessageCipher',
+                                 'lastMessageId', 'lastPreviewBy',
+                                 'lastSenderId', 'updatedAt', 'unreadCounts', 'mutedBy',
+                                 'pinnedMessages', 'encryptionKey', 'keyVersion'])
+          // Group management: group admins only
+          || (isGroup() && isGroupAdmin()
+              && changedKeys().hasOnly(['name', 'photoURL', 'admins', 'participants',
+                                        'participantNames', 'participantPhotos',
+                                        'lastMessage', 'updatedAt']))
+          || (isGroup() && isSelfLeave())
+        );
+
+      // Direct chats: either participant. Groups: group admins.
+      allow delete: if isParticipant() && (!isGroup() || isGroupAdmin());
+
+      // ── Group key versions ─────────────────────────────────────────────────
+      // { version, members[], wrapped: { uid: key encrypted to that member } }.
+      // The server only ever sees wrapped (encrypted) keys.
+      match /keys/{version} {
+        function keyChatPath() { return /databases/$(database)/documents/chats/$(chatId); }
+        function inKeyChat() {
+          return signedIn() && exists(keyChatPath()) && me() in get(keyChatPath()).data.participants;
+        }
+
+        allow read: if inKeyChat();
+        allow create: if signedIn() && notBanned()
+          && me() in getAfter(keyChatPath()).data.participants
+          && request.resource.data.createdBy == me()
+          && request.resource.data.version == int(version)
+          && int(version) <= getAfter(keyChatPath()).data.get('keyVersion', 0)
+          && request.resource.data.keys().hasOnly(['version', 'legacy', 'members', 'wrapped', 'createdBy', 'createdAt']);
+        // Only adding wraps for more members (shares pre-v3 history with people
+        // who set up encryption later). Existing wraps can't change.
+        allow update: if inKeyChat() && notBanned()
+          && changedKeys().hasOnly(['wrapped', 'members'])
+          && request.resource.data.wrapped.diff(resource.data.wrapped).changedKeys().size() == 0
+          && request.resource.data.wrapped.diff(resource.data.wrapped).removedKeys().size() == 0
+          && request.resource.data.members.toSet().hasAll(resource.data.members);
+        allow delete: if inKeyChat()
+          && (get(keyChatPath()).data.get('type', 'direct') != 'group'
+              || me() in get(keyChatPath()).data.get('admins', []));
+      }
+
+      // ── Messages ───────────────────────────────────────────────────────────
+      match /messages/{messageId} {
+        function chatPath() { return /databases/$(database)/documents/chats/$(chatId); }
+        function inChat() {
+          return signedIn() && exists(chatPath()) && me() in get(chatPath()).data.participants;
+        }
+        // Content fields that only ever travel inside the encrypted envelope.
+        function plaintextContentFields() {
+          return ['fileUrl', 'fileName', 'fileType', 'waveform', 'replyTo', 'forwardedFrom'];
+        }
+
+        allow read: if inChat();
+        // User messages must be v3 end-to-end encrypted; call-history entries
+        // (systemType) carry no content.
+        allow create: if inChat() && notBanned() && request.resource.data.senderId == me()
+          && (request.resource.data.get('systemType', null) != null
+              || (request.resource.data.get('v', 0) == 3
+                  && request.resource.data.get('encrypted', false) == true
+                  && request.resource.data.text is string
+                  && !request.resource.data.keys().hasAny(plaintextContentFields())));
+        allow update: if inChat() && resource.data.senderId == me()
+          && request.resource.data.senderId == me()
+          && !changedKeys().hasAny(plaintextContentFields().concat(['v', 'encrypted']));
+        // Any participant (the app offers "clear history" / "delete chat")
+        allow delete: if inChat();
+      }
+    }
+
+    // ── Calls (signalling) ───────────────────────────────────────────────────
+    match /calls/{callId} {
+      function isPartyTo(data) {
+        return signedIn() && (data.callerId == me() || data.calleeId == me());
+      }
+      allow read: if isPartyTo(resource.data);
+      allow create: if signedIn() && notBanned() && request.resource.data.callerId == me();
+      allow update: if isPartyTo(resource.data)
+        && !changedKeys().hasAny(['callerId', 'calleeId']);
+      allow delete: if isPartyTo(resource.data);
+    }
+
+    // ── Stories (published by admins) ────────────────────────────────────────
+    // Users see published stories only (drafts stay private to admins).
+    // Anyone signed in may add exactly +1 view — nothing else.
+    match /stories/{storyId} {
+      allow read: if isAppAdmin() || (signedIn() && resource.data.status == 'published');
+      allow create, delete: if isAppAdmin();
+      allow update: if isAppAdmin()
+        || (signedIn() && resource.data.status == 'published'
+            && changedKeys().hasOnly(['views'])
+            && request.resource.data.views == resource.data.get('views', 0) + 1);
+    }
+
+    // ── Reports (abuse reports) ──────────────────────────────────────────────
+    match /reports/{reportId} {
+      allow create: if signedIn() && notBanned()
+        && request.resource.data.reporterId == me()
+        && request.resource.data.status == 'pending'
+        && request.resource.data.keys().hasOnly(['reporterId', 'reportedEntityId', 'entityType',
+                                                 'reason', 'status', 'timestamp'])
+        && request.resource.data.reason is string && request.resource.data.reason.size() <= 50;
+      allow read, update: if isAppAdmin();
+      allow delete: if false;  // kept for the record
+    }
+
+    // ── Admin audit log: append-only ─────────────────────────────────────────
+    match /activities/{activityId} {
+      allow read: if isAppAdmin();
+      allow create: if isAppAdmin() && request.resource.data.actorId == me();
+      allow update, delete: if false;
+    }
+
+    // ── Anonymous daily statistics, written only by the backend ──────────────
+    match /stats/{docId} {
+      allow read: if isAppAdmin();
+      allow write: if false;
+    }
+
+    // App configuration: read before login (sign-up screen), written by admins.
+    match /system/{docId} {
+      allow read: if true;
+      allow write: if isAppAdmin();
+    }
+  }
+}
