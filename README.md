@@ -4,6 +4,8 @@ A messenger with end-to-end encryption, built as a Progressive Web App on Fireba
 
 VoidTalk supports direct chats and groups, voice messages, files, voice and video calls, and stories. The interface is Telegram-style and works on desktop and mobile, in light and dark themes, in English and Russian. Message text, attachments and previews are encrypted in the browser, so the server stores only ciphertext.
 
+Try this app at: https://voidtalk-75df8.web.app/
+
 ## Features
 
 - **Chats:** direct messages and groups, with replies, forwarding, editing, pinning, starred messages, search and multi-select.
