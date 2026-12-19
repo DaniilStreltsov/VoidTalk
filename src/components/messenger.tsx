@@ -23,6 +23,7 @@ import { EncryptionInfoDialog, TrustBanner } from "./EncryptionInfo"
 import { ConfirmHost, confirmDialog } from "./ConfirmDialog"
 import { SelectionBar, ForwardDialog } from "./message-selection"
 import { requestNotificationsFromGesture } from "../lib/notifications"
+import { platform } from "../lib/platform"
 import { formatListTime, formatLastSeen, isOnline, describeMessage } from "@/lib/chat-ui"
 
 export function Messenger() {
@@ -71,7 +72,7 @@ export function Messenger() {
           </div>
 
           <div className="font-mono text-sm font-bold w-1/3 text-center">
-            {callStatus === 'ringing' ? (callData?.type === 'incoming' ? 'Ringing...' : 'Calling...') : (typeof callDuration === 'number' ? formatDuration(callDuration) : '00:00')}
+            {callStatus === 'ringing' ? (callData?.type === 'incoming' ? 'Ringing...' : 'Calling...') : callStatus === 'connecting' ? 'Connecting...' : callStatus === 'ended' ? 'Call ended' : formatDuration(callDuration)}
           </div>
 
           <div className="flex items-center justify-end gap-3 w-1/3">
@@ -199,8 +200,12 @@ export function Messenger() {
             const chatName = isGroup ? data.name : (profileMapRef.current[otherId]?.name || data.participantNames?.[otherId] || "User")
 
             const notify = (messageBody: string) => {
+              // Native WebView shells show their own system notification.
+              if (platform.isNative) {
+                platform.notify({ title: chatName, body: messageBody, tag: change.doc.id, data: { chatId: change.doc.id } })
+              }
               // System Notification
-              if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+              else if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
                 if ('serviceWorker' in navigator) {
                   // Use getRegistration instead of ready to prevent hanging forever in dev mode
                   navigator.serviceWorker.getRegistration().then(registration => {

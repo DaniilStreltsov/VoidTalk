@@ -32,7 +32,6 @@ add_executable(voidtalk-backend
   src/transcode.cpp
   src/handlers.cpp
   src/firebase_auth.cpp
-  src/zego.cpp
   src/firestore_event.cpp
 )
 
@@ -45,3 +44,21 @@ target_link_libraries(voidtalk-backend PRIVATE
   Threads::Threads
 )
 target_compile_options(voidtalk-backend PRIVATE -Wall -Wextra)
+
+# STUN/TURN relay for calls (runs on a VM, see turn/deploy-turn.sh).
+# Shares logging, HTTP and Google auth helpers with the API.
+add_executable(voidtalk-turn
+  turn/main.cpp
+  turn/stun.cpp
+  turn/turn_server.cpp
+  src/util.cpp
+  src/http_client.cpp
+  src/google_auth.cpp
+)
+target_include_directories(voidtalk-turn PRIVATE src)
+target_link_libraries(voidtalk-turn PRIVATE
+  nlohmann_json::nlohmann_json
+  CURL::libcurl
+  OpenSSL::Crypto
+)
+target_compile_options(voidtalk-turn PRIVATE -Wall -Wextra)

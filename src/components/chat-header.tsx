@@ -46,7 +46,9 @@ interface ChatHeaderProps {
 }
 
 export function ChatHeader({ user, typing, isMuted, messages = [], members = [], searchQuery = "", onSearchChange, onToggleMute, onBack, matchCount, currentMatchIndex, onPrevMatch, onNextMatch, activeChatId, isGroup, isAdmin, onOpenInfo, infoOpen, openSearchSignal, onClearHistory, onBlockUser, onReport, onDeleteChat, isBlocked, onOpenEncryption }: ChatHeaderProps) {
-  const { startCall, startGroupCall } = useCall()
+  const { startCall, startGroupCall, joinGroupCall, activeGroupCalls, callData } = useCall()
+  const liveCall = activeChatId ? activeGroupCalls[activeChatId] : undefined
+  const inLiveCall = !!liveCall && callData?.callId === liveCall.callId
   const { t, lang } = useLanguage()
   const [isSearchOpen, setIsSearchOpen] = useState(false)
 
@@ -175,6 +177,30 @@ export function ChatHeader({ user, typing, isMuted, messages = [], members = [],
           </DropdownMenu>
         </div>
       </header>
+
+      {/* A group call is running in this chat: Telegram-style join bar */}
+      {liveCall && !inLiveCall && (
+        <div className="flex items-center gap-3 border-b border-border bg-card px-3 py-1.5 animate-in fade-in slide-in-from-top-1 duration-200 md:px-4">
+          <span className="relative flex size-2.5 shrink-0">
+            <span className="absolute inline-flex size-full animate-ping rounded-full bg-[#3fc35a] opacity-60" />
+            <span className="relative inline-flex size-2.5 rounded-full bg-[#3fc35a]" />
+          </span>
+          <div className="min-w-0 flex-1 leading-tight">
+            <div className="truncate text-[14px] font-medium">
+              {liveCall.callType === 'video' ? (lang === 'RU' ? 'Видеочат' : 'Video chat') : (lang === 'RU' ? 'Голосовой чат' : 'Voice chat')}
+            </div>
+            <div className="truncate text-[12.5px] text-muted-foreground">
+              {lang === 'RU' ? `участников: ${liveCall.joined.length}` : `${liveCall.joined.length} ${liveCall.joined.length === 1 ? 'participant' : 'participants'}`}
+            </div>
+          </div>
+          <button
+            onClick={() => joinGroupCall(liveCall.callId)}
+            className="rounded-full bg-primary px-4 py-1 text-[13px] font-semibold uppercase tracking-wide text-primary-foreground hover:bg-primary/90"
+          >
+            {lang === 'RU' ? 'Войти' : 'Join'}
+          </button>
+        </div>
+      )}
 
       {/* Expanded Search Bar */}
       {isSearchOpen && (

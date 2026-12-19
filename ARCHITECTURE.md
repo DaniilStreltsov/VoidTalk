@@ -39,9 +39,9 @@ The guiding split is:
 | Data storage & real-time sync | Firestore | Live listeners, offline cache, security rules |
 | Files (attachments, voice, avatars, story media) | Cloud Storage for Firebase | Large binary objects, rule-protected |
 | Access control | Firestore / Storage security rules | Enforced by Google on every client request |
-| Signing call tokens (needs the Zego secret) | C++ backend, `voidtalk-api` | Secrets can't be shipped to browsers |
+| Short-lived relay (TURN) credentials for calls | C++ backend, `voidtalk-api` | Signed with a secret that can't be shipped to browsers |
 | Reacting to new data (push for calls, audio transcoding, stats) | C++ backend, `voidtalk-events` | Needs privileged access and ffmpeg |
-| Voice/video media | ZEGOCLOUD | Real-time media relay (WebRTC) |
+| Voice/video media | Browser WebRTC, device to device; C++ `voidtalk-turn` relay when no direct path exists | End-to-end encrypted (DTLS-SRTP keyed through authenticated, encrypted signalling) |
 
 ```mermaid
 flowchart LR
@@ -49,7 +49,7 @@ flowchart LR
     UI["React UI"]
     E2E["CryptoContext + lib/e2e<br/>(Web Crypto API)"]
     IDB[("IndexedDB<br/>device vault key")]
-    ZSDK["ZEGOCLOUD UIKit"]
+    RTC["lib/calls<br/>(WebRTC mesh)"]
     SW["Service worker<br/>(PWA + FCM)"]
   end
 
@@ -68,7 +68,9 @@ flowchart LR
     SM["Secret Manager"]
   end
 
-  ZEGO["ZEGOCLOUD media servers"]
+  subgraph VM["Compute Engine VM"]
+    TURN["voidtalk-turn<br/>(C++ STUN/TURN)"]
+  end
 
   UI --> HOST
   UI <--> AUTH
@@ -82,7 +84,9 @@ flowchart LR
   EVT --> FS
   EVT --> ST
   EVT --> FCM --> SW
-  ZSDK <--> ZEGO
+  RTC <-. "encrypted signalling" .-> FS
+  RTC <== "DTLS-SRTP media (P2P or relayed)" ==> TURN
+  API -. "TURN credentials" .-> RTC
 ```
 
 ---
@@ -98,11 +102,11 @@ flowchart LR
 | Files | Cloud Storage for Firebase | `europe-central2` | |
 | Auth | Firebase Authentication | global | Email/password, Google, phone (SMS) |
 | Push | Firebase Cloud Messaging | global | Used for incoming-call notifications |
-| Secrets | Secret Manager | automatic | `ZEGO_SERVER_SECRET` |
-| Calls | ZEGOCLOUD | ZEGO's network | Third-party WebRTC infrastructure |
+| Call relay | Compute Engine VM `voidtalk-turn` (e2-micro, Container-Optimized OS) | `europe-west1-b` | Own C++ STUN/TURN server; UDP+TCP 3478, relay ports 49152–49451/udp |
+| Secrets | Secret Manager | automatic | `turn-secret` (shared by the API and the relay) |
 
 Because the API sits behind the Hosting rewrite, the browser calls it on the
-**same origin** (`/api/zego-token`) — no CORS, and no backend URL in the frontend.
+**same origin** (`/api/ice-servers`) — no CORS, and no backend URL in the frontend.
 
 Both Cloud Run services run **the same container image**; the `SERVICE_ROLE`
 environment variable (`api`, `events`, or `all` for local testing) decides which
@@ -114,14 +118,14 @@ routes the binary registers.
 
 **Stack:** React 19, Vite 7, Tailwind CSS v4, Radix/shadcn UI components,
 lucide-react icons, react-hot-toast, `vite-plugin-pwa` (installable, offline
-shell), Firebase JS SDK v10+, ZEGOCLOUD UIKit Prebuilt.
+shell), Firebase JS SDK v10+. Calls use the browser's own WebRTC (no call SDK).
 
 ### 3.1 Entry and app shell
 
 | File | Responsibility |
 |---|---|
 | `src/main.jsx` | Mounts React. |
-| `src/App.jsx` | Provider tree: `ErrorBoundary → ThemeProvider → LanguageProvider → AuthProvider → CallProvider`. Routes: `/admin` → `AdminPanel`, otherwise `Auth` (signed out) or `Messenger` (signed in). Shows a *suspended* screen when the user's profile has `status: 'banned'` (live listener) and a *maintenance* screen when `system/config.maintenanceMode` is on. Always renders `CallScreen` so calls can ring on any page. |
+| `src/App.jsx` | Provider tree: `ErrorBoundary → ThemeProvider → LanguageProvider → AuthProvider`; signed in: `CryptoProvider → CallProvider → Messenger + CallScreen` (calls are negotiated with the end-to-end keys). Routes: `/admin` → `AdminPanel`, otherwise `Auth` (signed out) or `Messenger` (signed in). Shows a *suspended* screen when the user's profile has `status: 'banned'` (live listener) and a *maintenance* screen when `system/config.maintenanceMode` is on. `CallScreen` sits next to the messenger, so calls ring on every screen. |
 | `src/firebase.js` | Initialises the Firebase app from `VITE_FIREBASE_*` env vars; exports `auth`, `db`, `storage`, `messaging`. These values are public identifiers, not secrets — access is controlled by the security rules. |
 
 ### 3.2 Contexts (global state)
@@ -144,11 +148,12 @@ shell), Firebase JS SDK v10+, ZEGOCLOUD UIKit Prebuilt.
   idle. Uses `updateDoc` (never creates the profile), and all listeners are torn
   down on every auth change.
 
-**`CallContext.jsx`** — call *signalling* through Firestore (`calls/{id}`):
-creating a call (`status: 'ringing'`, `zegoRoomId`, caller/callee info),
-listening for incoming calls addressed to me, accepting (`'connected'`), ending
-(`'ended'`), ringtone, group-call member list, and writing a call-history system
-message into the chat when a call ends.
+**`CallContext.tsx`** — call lifecycle (see [§3.5](#35-calls-webrtc)): creating
+`calls/{id}`, ringing (ringtone, native call UI, notification), answering, busy /
+declined / missed / ended states, joining and leaving group calls, the ring timeout,
+the call-history system message, and the state `CallScreen` renders (participants,
+mic/camera/screen state, emoji key). Remote audio plays from `<audio>` elements
+owned by the provider, so it keeps playing while the call UI is minimized.
 
 **`CryptoContext.tsx`** — `CryptoProvider` wraps the messenger and exposes
 `useE2E()`: the encryption vault (set up / unlock / reset / change passphrase), key
@@ -178,7 +183,7 @@ page and admin panel.
 | `people-panels.tsx` | New chat (people search) and two-step *create group* flow (members → name/photo). |
 | `ProfileSettings.tsx` | Settings, opened inside the left column: profile card, account (email, only shown to the owner; @username; bio), starred messages, night mode, language, encryption passphrase, log out. *Edit profile* sub-page changes the name, the bio (≤ 70 characters, public, stored as `users/{uid}.bio`; the rules allow at most 140) and the photo (`avatars/{uid}/…`). |
 | `StoriesList.tsx` | Story rings and the viewer (full screen on phones, 9:16 card on desktop). Counts an anonymous `+1` view per device. |
-| `CallScreen.tsx` | Ringing UI, then hosts the ZEGOCLOUD UIKit once connected. Fetches the call token from the backend while ringing. |
+| `CallScreen.tsx` | Telegram-style call UI: 1:1 (blurred avatar or full-screen video, picture-in-picture self view, emoji key, round controls) and group (tile grid with speaking rings, tap to enlarge), plus the "voice chat started" join card. |
 | `AdminPanel.tsx` | `/admin`: dashboard (users, online, daily stats), users (search, ban/unban — contact details masked), stories CRUD, reports queue, settings (push, maintenance, registration), append-only activity log. Requires `role/type == 'admin'`; every action is also enforced by rules. |
 | `ConfirmDialog.tsx`, `UserAvatar.tsx`, `PinBanner.tsx`, `chat-empty.tsx`, `ui/*` | Shared UI pieces. |
 
@@ -191,23 +196,97 @@ page and admin panel.
 | `lib/crypto.ts` | **Legacy (v1/v2), read-only:** decrypts messages from before v3. |
 | `components/EncryptionGate.tsx`, `components/EncryptionInfo.tsx` | Passphrase screens; per-chat Encryption dialog (security code) and key-change banner. |
 | `hooks/useUserSearch.ts` | Debounced people search (by username / display name); never returns email or phone; hides banned users. |
-| `lib/zegoToken.ts` | `POST /api/zego-token` with the Firebase ID token; caches per room; retries once with a forced-fresh ID token on 401. |
+| `lib/calls/session.ts` | `CallSession`: the WebRTC mesh engine (no React/Firebase inside). |
+| `lib/calls/signaling.ts` | End-to-end encrypted signalling over Firestore (`calls/{id}/peers`, `calls/{id}/signals`). |
+| `lib/calls/iceServers.ts` | `POST /api/ice-servers` with the Firebase ID token; caches the STUN/TURN list for half its lifetime; falls back to public STUN without a backend. |
+| `lib/platform.ts` | Platform layer for native WebView shells (see [§3.6](#36-platform-layer-desktop-and-android-shells)). |
 | `lib/notifications.ts` | Asks for notification permission only from a user gesture; saves the FCM token. |
 | `lib/chat-ui.ts` | Formatting helpers (avatar colours, initials, list times, "last seen", online check, message descriptions). |
 | `public/firebase-messaging-sw.js` | FCM background handler: shows the incoming-call notification and focuses/opens the app on click. |
 
-### 3.5 Build-time patches (`vite.config.js`)
+### 3.5 Calls (WebRTC)
 
-Two bugs inside `@zegocloud/zego-uikit-prebuilt` 2.17.x are patched while bundling
-(both for production builds and the dev server's pre-bundling):
+Calls are VoidTalk's own: browser WebRTC for media, Firestore for signalling, and a
+C++ relay for networks where devices can't reach each other. No third-party call
+service is involved.
 
-1. `destroy()` nulls its telemetry tracer *before* unmounting its UI, whose unmount
-   still uses the tracer → `createSpan` is made a no-op when the tracer is gone.
-2. `useAudioOut()` calls `setSinkId()` without a `catch`; Firefox rejects it →
-   the failure is ignored (audio stays on the default speaker).
+**Topology — mesh.** Every participant has one `RTCPeerConnection` to every other
+participant (1:1 = one connection; a group of *n* = *n−1* per person). Media goes
+device to device; when NATs or firewalls block that, it goes through the TURN relay,
+which only forwards encrypted packets. Mesh keeps the server out of the media path
+entirely, which is what makes the calls end-to-end encrypted, at the cost of upload
+bandwidth: group calls are limited to **8 people**, and video in group calls is sent
+at 640×360 / ≤ 600 kbit/s (1:1: 720p / ≤ 1.5 Mbit/s).
 
-If a ZEGO update changes that code, the build prints `[zego-patch] pattern not
-found` instead of failing.
+**Why it is end-to-end encrypted.** WebRTC always encrypts media with DTLS-SRTP;
+the keys come from a DTLS handshake whose certificates are pinned by the
+`a=fingerprint` lines in the SDP. Whoever can rewrite the SDP can put themselves in
+the middle — normally that is the signalling server. Here every signalling message
+(offer, answer, ICE candidates) is sealed exactly like a direct message: ECDH between
+the two people's **signed** DM keys → HKDF → AES-256-GCM, with associated data
+`call:<callId> | <signal doc id> | <sender uid> | signal`. So the server (and Google)
+can neither read the SDP — it never sees anyone's IP addresses — nor change the
+fingerprints, and a group member can't pretend to be another member towards a third
+person. A 1:1 call also shows a 4-emoji key derived from both DTLS fingerprints
+(SHA-256, 24 bits, the same on both screens); comparing it proves nobody is in the
+middle even if a DM key had been stolen. Calls to a contact whose security key
+changed are refused until the change is reviewed, like messages.
+
+**Signalling documents** (all with an `expireAt` TTL of 24 h):
+
+* `calls/{id}` — who may join (`members`), who is in (`joined`), status.
+* `calls/{id}/peers/{uid}` — `{uid, session, joinedAt, heartbeat}`; a heartbeat every
+  10 s, entries older than 35 s count as gone. `session` is random per join, so a
+  page reload replaces the old connection cleanly.
+* `calls/{id}/signals/{id}` — `{from, to, ct, at}`, `ct` = sealed
+  `{payload, senderSession, recipientSession, seq}`; the recipient deletes it after
+  reading.
+
+**Connection setup.** For each pair the participant with the smaller uid sends the
+offer, so offers never collide. The offer always negotiates one audio and one video
+transceiver plus a data channel; turning the camera on, switching cameras or sharing
+the screen later is `replaceTrack` with no renegotiation. ICE candidates are batched
+(one encrypted write per ~120 ms) and may arrive before the offer (they're held).
+If a connection drops, the offerer does an ICE restart after 4 s (up to 3 times).
+Mic/camera/screen state travels over the data channel (also inside DTLS), not
+through Firestore. Speaking indicators use `getSynchronizationSources()` audio
+levels for others and a Web Audio analyser for yourself.
+
+**1:1 flow.** The caller creates `calls/{id}` (`status: ringing`, `members:
+[caller, callee]`) and joins at once; the callee's listener (`members
+array-contains me`) rings; *Accept* sets `status: connected` and joins; WebRTC
+connects; either side sets `ended`. `declined` / `busy` (callee already in a call) /
+`missed` (no answer in 45 s) / `canceled` end it early. Answering on one device
+stops the ringing on the others. The caller writes the call-history message.
+
+**Group flow (Telegram-style "voice chat").** Starting a call in a group creates
+`calls/{id}` with `isGroup: true, status: connected` and everyone in the chat as
+`members`; members are not rung — they get a "voice chat started" card, a push
+notification, and a *Join* bar in the chat header while it runs. Joining adds
+yourself to `joined`; the last one to leave sets `ended` and writes the history
+message.
+
+### 3.6 Platform layer (desktop and Android shells)
+
+`lib/platform.ts` is the only place that knows whether VoidTalk runs in a browser
+or in a native WebView shell, so the same web app can be wrapped for Windows/macOS
+(WebView2 / WKWebView) and Android (WebView) later. The app calls `platform.*` for
+notifications, the incoming-call UI, keeping a call alive (foreground service /
+wake lock), speaker routing, vibration, push tokens and opening links. In a browser
+these use web APIs; in a shell they become JSON messages over a small bridge:
+
+* web → native: `window.VoidTalkNative.postMessage(json)` (Android),
+  `chrome.webview.postMessage` (WebView2) or `webkit.messageHandlers.voidtalk`
+  (WKWebView) — `notify`, `incomingCall`, `dismissCall`, `callActive`, `speaker`,
+  `vibrate`, `getPushToken`, `openExternal`;
+* native → web: `window.__voidtalk.receive({type, …})` — `pushToken`, `callAction`
+  (answer / decline / end from the native call screen), `resume`.
+
+The full message list and the shell requirements (camera/mic permission handling,
+media playback without a gesture, https) are documented at the top of the file.
+Web push (`getMessaging`) is optional: in a shell the native app's FCM token is
+stored instead, and the C++ backend pushes to it the same way. Features a WebView
+lacks are detected, not assumed (screen sharing, audio-output selection).
 
 ---
 
@@ -424,8 +503,11 @@ key backups, plaintext group keys and non-v3 messages.
    the group key could forge a message that appears to come from another member.
    Outsiders and the operator can't. (Signal solves this with per-sender signing keys.)
 5. **Metadata** in §4.8 stays visible, and so do group names and photos.
-6. **Calls are not end-to-end encrypted by VoidTalk.** Media flows through
-   ZEGOCLOUD's servers with transport encryption. *(Not solvable in this design.)*
+6. **Call metadata is visible, and group calls are small.** Call media and
+   signalling are end-to-end encrypted ([§3.5](#35-calls-webrtc)), but the server sees
+   who called whom, when, for how long, and the relay sees the two devices' IP
+   addresses when it is used. Mesh topology limits group calls to 8 people; larger
+   calls would need an SFU with frame encryption (Insertable Streams + group key).
 7. **It is a web app.** The code that does the encryption is downloaded on every
    visit; a compromised deployment could ship code that steals keys. Native apps
    with signed binaries reduce (but don't remove) this risk. *(Not solvable in this
@@ -440,15 +522,15 @@ key backups, plaintext group keys and non-v3 messages.
 The browser does almost everything directly against Firebase. The backend exists
 only for operations that need **secrets or privileges**:
 
-* signing ZEGOCLOUD call tokens (needs the Zego **ServerSecret**);
+* issuing short-lived TURN relay credentials for calls (HMAC with a server secret);
 * sending push notifications (needs FCM admin credentials);
 * transcoding voice messages to a format iOS can play (needs ffmpeg);
 * writing anonymous daily statistics (clients may not write `stats/`).
 
-**Language:** C++17, built with CMake in a two-stage Docker image
+**Language:** C++20, built with CMake in a two-stage Docker image
 (Debian bookworm-slim; runtime adds `ca-certificates`, `libcurl4`, `libssl3`,
 `ffmpeg`). Libraries: cpp-httplib (HTTP server), nlohmann/json, libcurl (outgoing
-HTTPS), OpenSSL (RS256 verification, AES-CBC for Zego tokens, random numbers).
+HTTPS), OpenSSL (RS256 verification, HMAC-SHA1 for TURN credentials, random numbers).
 
 There is **no Firebase Admin SDK for C++**, so the backend talks to Google's REST
 APIs directly with OAuth access tokens from the Cloud Run metadata server.
@@ -458,7 +540,7 @@ APIs directly with OAuth access tokens from the Cloud Run metadata server.
 | File | Responsibility |
 |---|---|
 | `main.cpp` | Starts the HTTP server; registers routes by `SERVICE_ROLE`; global exception handler (→ `500 {"error":"internal"}`); graceful stop on `SIGTERM`. Eventarc routes always acknowledge with 2xx (errors are logged) so events aren't redelivered for 24 h. |
-| `handlers.cpp` | The business logic: `issueZegoToken`, `onCallCreated`, `onMessageCreated`, the stats counter and the push on/off switch. |
+| `handlers.cpp` | The business logic: `issueIceServers`, `onCallCreated`, `onMessageCreated`, the stats counter and the push on/off switch. |
 | `firebase_auth.cpp` | Verifies **Firebase ID tokens** (JWT, RS256) without the Admin SDK: splits the JWT, base64url-decodes, fetches Google's signing certificates (`securetoken@system.gserviceaccount.com`, cached for 1 h, refreshed on an unknown `kid` at most once a minute, always fetched on first use), verifies the signature with OpenSSL, then checks `aud == projectId`, `iss == https://securetoken.google.com/<projectId>`, `exp`, `iat`, `auth_time` (5 min clock skew) and `sub`. Returns the uid. |
 | `google_auth.cpp` | Gets an OAuth access token for the service account from the metadata server (cached until one minute before expiry); finds the project id (env `GOOGLE_CLOUD_PROJECT` or metadata). For local runs, `GOOGLE_OAUTH_ACCESS_TOKEN` overrides. |
 | `firestore.cpp` | Minimal Firestore REST client: `getDocument`, `queryEquals` (`:runQuery`), `updateStringFields` (PATCH with field mask), `incrementCounters` (`:commit` with `fieldTransforms.increment`), and helpers to read typed values. |
@@ -466,28 +548,29 @@ APIs directly with OAuth access tokens from the Cloud Run metadata server.
 | `fcm.cpp` | Sends one FCM HTTP v1 message (notification + string data map, TTL, high priority). Reports `Ok`, `Unregistered` (dead token) or error. |
 | `storage.cpp` | Parses Firebase download URLs to bucket/path; downloads and uploads objects through the Cloud Storage JSON API; builds new download URLs with a fresh `firebaseStorageDownloadTokens`. |
 | `transcode.cpp` | Runs `ffmpeg` with `posix_spawnp` (no shell → no injection): mono, 22.05 kHz, 64 kbit/s MP3. Captures ffmpeg's stderr for errors. |
-| `zego.cpp` | Generates ZEGOCLOUD **Token04**: JSON `{app_id, user_id, nonce, ctime, expire, payload}` encrypted with AES-CBC (key = ServerSecret, random 16-byte IV), packed as `expire | ivLen | iv | cipherLen | cipher`, base64 with the `04` prefix. `roomPrivilegePayload(roomId)` limits the token to one room (login + publish). |
 | `http_client.cpp` | libcurl wrapper (method, headers, body, timeout) with TLS verification on. |
 | `util.cpp` | Structured logging to stdout/stderr (Cloud Logging picks it up), base64/base64url, UUIDv4, `getEnv`. |
+| `turn/stun.cpp` | STUN/TURN message codec (RFC 8489/8656): attributes, XOR addresses, MESSAGE-INTEGRITY (HMAC-SHA1), FINGERPRINT (CRC-32). |
+| `turn/turn_server.cpp` | The relay (separate binary `voidtalk-turn`, see [§5.6](#56-turn-relay-voidtalk-turn)). |
+| `turn/main.cpp` | Relay configuration; reads the secret from Secret Manager and the public IP from the VM metadata. |
 
 ### 5.3 HTTP API (`voidtalk-api`)
 
 | Route | Auth | Description |
 |---|---|---|
 | `GET /api/health` | none | `{status, service, role}` |
-| `POST /api/zego-token` | `Authorization: Bearer <Firebase ID token>` | Body `{"roomId": "..."}`. Returns `{appId, token, userId, expiresAt}`. |
+| `POST /api/ice-servers` | `Authorization: Bearer <Firebase ID token>` | Returns `{iceServers: [{urls}, {urls, username, credential}], ttl}` for `RTCPeerConnection`. |
 | `GET /` | none | Health check for Cloud Run |
 
-`/api/zego-token` step by step:
+`/api/ice-servers` step by step:
 
 1. Verify the ID token → uid (401 if invalid; the reason is logged, the token never).
-2. Validate `roomId` (1–128 chars, `[A-Za-z0-9_-]`) → 400 otherwise.
-3. Refuse banned users (403).
-4. **Authorise the room:** allowed if the user is a participant of `chats/{roomId}`
-   (group calls use the chat id as the room) **or** is the caller/callee of a
-   `calls` document with that `zegoRoomId` whose status is `ringing` or `connected`.
-5. Issue a Token04 valid for 3 hours for a per-session Zego user id
-   (`<uid>_<timestamp>`), with `Cache-Control: no-store`.
+2. Refuse banned users (403).
+3. Return the STUN URLs and, if `TURN_URLS` is configured, TURN credentials in the
+   standard "TURN REST" form also used by coturn: `username = "<expiry>:<uid>"`,
+   `credential = base64(HMAC-SHA1(TURN_SECRET, username))`, valid `TURN_TTL`
+   (6 h). The relay recomputes the HMAC, so it needs no database; `Cache-Control:
+   no-store`. Without a relay configured, a public STUN server is returned.
 
 ### 5.4 Event handlers (`voidtalk-events`)
 
@@ -498,11 +581,13 @@ Eventarc triggers (`google.cloud.firestore.document.v1.created`, protobuf payloa
 | `voidtalk-call-created` | `calls/{callId}` | `/events/call-created` | `onCallCreated` |
 | `voidtalk-message-created` | `chats/{chatId}/messages/{messageId}` | `/events/message-created` | `onMessageCreated` |
 
-**`onCallCreated`** — for a new `ringing` call: increments today's `calls` stat;
-if push is enabled in `system/config`, reads the callee's `fcmToken` and sends
-"Incoming (Video) Call — <name> is calling you..." with data
-`{type: call_invite, callId, chatId, callerId, callType}`. An `UNREGISTERED`
-response clears the stale token.
+**`onCallCreated`** — increments today's `calls` stat and, if push is enabled in
+`system/config`: for a new 1:1 call (`ringing`) pushes "Incoming (Video) Call —
+<name> is calling you..." to the callee (`type: call_invite`); for a new group call
+pushes "Voice/Video chat started — <name> started a call in <group>" to every other
+member (`type: group_call`, at most 50). Data `{type, callId, chatId, callerId,
+callType}`; nothing about the media or the keys. An `UNREGISTERED` response clears
+the stale token.
 
 **`onMessageCreated`** — increments today's `messages` counter for user messages.
 For **legacy** (pre-v3) messages with a plaintext audio attachment in a format iOS
@@ -517,17 +602,47 @@ only, never who or what.
 
 ### 5.5 Security properties of the backend
 
-* The Zego ServerSecret lives in **Secret Manager** and is injected as an env var
-  into `voidtalk-api` only; it never appears in the frontend or a `VITE_` variable.
+* The TURN secret is random (generated by `deploy.sh`), lives in **Secret Manager**,
+  and is injected into `voidtalk-api` and read by the relay VM itself; it never
+  appears in the frontend, a `VITE_` variable or VM metadata.
 * `voidtalk-events` can't be called from the internet (IAM `run.invoker` only for
   the service account Eventarc uses).
 * One dedicated service account with only what it needs: `datastore.user`,
   `storage.objectAdmin`, `firebasecloudmessaging.admin`, `eventarc.eventReceiver`,
   secret accessor, and invoker on the events service.
 * The backend bypasses security rules (service account), so every handler checks
-  authorisation itself (see the room check above).
+  authorisation itself.
 
 ---
+
+### 5.6 TURN relay (`voidtalk-turn`)
+
+A STUN/TURN server written for VoidTalk in C++ (RFC 8489 / 8656, IPv4), in
+`backend/turn/`. Cloud Run can't receive UDP, so it runs on a small Compute Engine
+VM (Container-Optimized OS, host networking), created by `backend/turn/deploy-turn.sh`.
+
+* **Transports:** clients over UDP or TCP on 3478 (TCP gets through networks that
+  block UDP); relayed traffic to peers over UDP from ports 49152–49451. One epoll
+  event loop, non-blocking sockets.
+* **Methods:** Binding, Allocate, Refresh, CreatePermission, ChannelBind, Send/Data
+  indications and ChannelData; retransmitted Allocates get the cached answer.
+* **Authentication:** long-term credentials with the REST-API username/password
+  above; `401` with a stateless HMAC nonce (10 min, bound to the client IP), `438`
+  for stale nonces, expired usernames are refused. Every response is signed
+  (MESSAGE-INTEGRITY) and carries a FINGERPRINT.
+* **Abuse protection:** never relays to private, loopback, link-local, CGNAT,
+  multicast or reserved addresses (so a user can't reach the VPC or the metadata
+  server); to its own public IP only towards its own relay ports, which are
+  delivered internally (two relayed clients on the same server); 32 allocations per
+  user, 2000 in total; TCP connections without an allocation close after 60 s; a
+  slow TCP reader loses packets instead of growing memory.
+* **Privacy:** media is DTLS-SRTP encrypted end to end, so the relay only sees
+  opaque packets. Logs contain the uid, duration and byte count of an allocation —
+  no addresses, nothing about content.
+
+Tested locally with two headless Chromium peers forced to `iceTransportPolicy:
+'relay'` over UDP and TCP (media flowed through the relay), plus wrong-secret and
+expired-credential cases (refused).
 
 ## 6. Data model (Firestore & Storage)
 
@@ -541,7 +656,9 @@ only, never who or what.
 | `chats/{chatId}` | `type ('direct'/'group'), participants[], admins[], name, photoURL, participantNames{}, participantPhotos{}, lastMessage ("🔒 Encrypted message"), lastMessageEncrypted, lastMessageCipher, lastMessageId, lastPreviewBy, lastSenderId, updatedAt, unreadCounts{}, mutedBy[], pinnedMessages[], keyVersion, createdAt` (`encryptionKey` only on not-yet-migrated pre-v3 groups) | Participants / group admins |
 | `chats/{chatId}/keys/{version}` | `version, members[], wrapped{uid: {to, epk, ct, by, sig}}, legacy (v0 only), createdBy, createdAt` | Participants (create next version; append wraps to v0) |
 | `chats/{chatId}/messages/{id}` | v3: `v, encrypted, text (sealed envelope), senderId, senderName, senderPhotoURL, timestamp`. Pre-v3 messages may also have `fileUrl, fileName, fileType, waveform, replyTo{…}, forwardedFrom`. Call history: `systemType, callType, callStatus, callDurationSec` | Sender (backend updates legacy `fileUrl` after transcoding) |
-| `calls/{callId}` | `callerId, calleeId, callerName, callerPhotoURL, calleeName, chatId, callType ('audio'/'video'), zegoRoomId, status ('ringing'/'connected'/'ended'), isGroup` | Caller / callee |
+| `calls/{callId}` | `type 'call', chatId, isGroup, callType ('audio'/'video'), callerId, callerName, callerPhotoURL, calleeId (1:1), groupName (group), members[], joined[], status ('ringing'/'connected'/'ended'/'declined'/'busy'/'missed'/'canceled'), startedAt, createdAt, answeredAt, endedAt, expireAt` | Members (each adds/removes only themself in `joined`) |
+| `calls/{callId}/peers/{uid}` | `uid, session, joinedAt, heartbeat, expireAt` | That user |
+| `calls/{callId}/signals/{id}` | `from, to, ct (sealed SDP/ICE), at, expireAt` | Sender creates; recipient reads/deletes |
 | `stories/{id}` | `title, content, type, image/mediaUrl, mediaType, link, status ('draft'/'published'), publishAt, expiresAt, views` | Admins (`views` +1 by anyone) |
 | `reports/{id}` | `reporterId, reportedEntityId, entityType, reason, status, timestamp` | Users create; admins review |
 | `activities/{id}` | Admin audit log (`actorId`, action, target, time) | Admins, append-only |
@@ -599,8 +716,14 @@ Highlights (`firestore.rules`, `storage.rules`):
   (`senderId == me`) and not while banned. A new message must be **v3 encrypted** with
   no plaintext content fields (call-history entries excepted). You can edit only
   your own messages, and never add plaintext content fields to them.
-* **Calls:** only the caller and callee can read/update; caller and callee ids are
-  immutable.
+* **Calls:** created only by a chat participant as themself, with `members` a subset
+  of that chat's participants (≤ 50), only themself in `joined`; a 1:1 call needs
+  exactly caller + callee, a group call a group chat. Members read and update the
+  status; identities, members, chat and type are immutable; `joined` changes only
+  by the caller's own uid (≤ 8). `peers/{uid}`: only your own entry, fixed fields.
+  `signals`: `from == me`, both ends members, only `from/to/ct/at/expireAt` (no
+  plaintext SDP), `ct` ≤ 64 KB, readable/deletable only by sender and recipient,
+  never editable. Verified with 33 cases through the Rules test API.
 * **Stories:** users see only published stories and may only do `views + 1`.
 * **Reports:** strict schema on create; only admins read/update; never deleted.
 * **Activities:** append-only admin audit log. **Stats:** backend-only writes.
@@ -656,28 +779,30 @@ sequenceDiagram
   participant C as Caller
   participant FS as Firestore
   participant EV as voidtalk-events
-  participant R as Callee
   participant API as voidtalk-api
-  participant Z as ZEGOCLOUD
+  participant R as Callee
+  participant T as voidtalk-turn
 
-  C->>FS: create calls/{id} {status: ringing, zegoRoomId, calleeId…}
-  C->>API: POST /api/zego-token {roomId} (Bearer ID token)
-  API->>FS: check caller is party to a ringing call in that room
-  API-->>C: Token04 (3 h, this room only)
+  C->>C: getUserMedia (inside the click)
+  C->>API: POST /api/ice-servers (Bearer ID token)
+  API-->>C: STUN + TURN credentials (6 h)
+  C->>FS: create calls/{id} {status: ringing, members, calleeId}
+  C->>FS: peers/{caller} (heartbeat)
   FS-->>EV: call created
-  EV->>FS: read callee fcmToken
-  EV->>R: FCM push "Incoming call" (if app closed)
+  EV->>R: FCM push "Incoming call" (if the app is closed)
   FS-->>R: snapshot: incoming call → ringing UI
-  R->>API: POST /api/zego-token {roomId}
-  R->>FS: update calls/{id} {status: connected}
-  C->>Z: join room with token
-  R->>Z: join room with token
-  Note over C,R: audio/video flows through ZEGOCLOUD
+  R->>FS: update {status: connected, joined += callee}, peers/{callee}
+  Note over C,R: smaller uid creates the offer
+  C->>FS: signals/{id} {ct: E2E-sealed offer}
+  R->>FS: signals/{id} {ct: E2E-sealed answer}, ICE batches
+  C-->>R: ICE checks: direct path if possible
+  C-->>T: …otherwise relayed (both sides allocate on the TURN server)
+  Note over C,R: DTLS-SRTP media, fingerprints authenticated by the E2E keys
   C->>FS: update {status: ended} + call-history message
 ```
 
-Group calls use the chat id as the Zego room; the token check is "participant of
-`chats/{roomId}`".
+Group calls work the same way between every pair of participants (see
+[§3.5](#35-calls-webrtc)).
 
 ### 8.4 Sign-up
 
@@ -706,8 +831,7 @@ user's app sees it immediately through its live listener and shows the
 `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`,
 `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`,
 `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_VAPID_KEY`. These are public by design.
-**Never** put the Zego ServerSecret (or any secret) in a `VITE_` variable — it ends
-up in the JavaScript bundle.
+**Never** put a secret in a `VITE_` variable — it ends up in the JavaScript bundle.
 
 ### 9.2 Backend (Cloud Run)
 
@@ -715,15 +839,18 @@ up in the JavaScript bundle.
 |---|---|---|
 | `SERVICE_ROLE` | both | `api` / `events` |
 | `GOOGLE_CLOUD_PROJECT` | both | `<your-project-id>` |
-| `ZEGO_APP_ID` | api | deploy argument |
-| `ZEGO_SERVER_SECRET` | api | Secret Manager `:latest` |
+| `TURN_SECRET` | api | Secret Manager `turn-secret:latest` (random, created by `deploy.sh`) |
+| `TURN_URLS` / `STUN_URLS` | api | the relay VM's static IP (`deploy.sh` looks it up); empty → public STUN |
+| `TURN_TTL` | api | credential lifetime in seconds (default 21600) |
+| `EXTERNAL_IP`, `TURN_SECRET_RESOURCE`, `RELAY_MIN_PORT`/`RELAY_MAX_PORT` | relay VM | set by `turn/deploy-turn.sh` |
 | `PORT` | both | set by Cloud Run (8080) |
 
 ### 9.3 Deploying
 
 | What | Command |
 |---|---|
-| Backend (build image with Cloud Build, deploy both services; first run also enables APIs, creates the service account, secret and Eventarc triggers) | `cd backend && ZEGO_APP_ID=<id> ./deploy.sh` (later: `SKIP_SETUP=1 …`) — Git Bash on Windows |
+| Backend (build image with Cloud Build, deploy both services; first run also enables APIs, creates the service account, the TURN secret, TTL policies and Eventarc triggers) | `cd backend && ./deploy.sh` (later: `SKIP_SETUP=1 ./deploy.sh`) — Git Bash on Windows |
+| Call relay (build image, static IP, firewall, VM; later runs update it) | `cd backend && ./turn/deploy-turn.sh`, then `./deploy.sh` again so the API hands out its address |
 | Web app | `npm run build` then `firebase deploy --only hosting` |
 | Rules | `firebase deploy --only firestore:rules,storage` |
 
@@ -746,8 +873,7 @@ Remaining encryption limitations are in [§4.9](#49-remaining-limitations). Othe
 | Chat writes | `unreadCounts` is read-modify-write from clients | Use `increment()` per participant field |
 | Scale | The client listens to *all* messages of *all* chats (for cross-chat search) | Paginate message listeners; server-side or on-device search index |
 | Presence | Polling-style `lastSeen` every minute | Realtime Database `onDisconnect` for instant online/offline |
-| Calls | Not E2E; depends on ZEGOCLOUD | Acceptable for most apps; document in the privacy policy |
-| Repo hygiene | Unused legacy components and files (see §11) | Delete |
+| Calls | Mesh: ≤ 8 people per group call; one relay VM | SFU with frame encryption for big calls; more relay regions |
 
 ---
 
@@ -762,19 +888,20 @@ VoidTalk/
 ├─ storage.rules            Storage security rules
 ├─ database.rules.json      Realtime Database rules (leftover, see §7)
 ├─ cors.json                Storage bucket CORS config
-├─ vite.config.js           Vite + PWA + Tailwind + ZEGO build-time patches
+├─ vite.config.js           Vite + PWA + Tailwind
 ├─ index.html
 ├─ public/                  Icons, ringtone, firebase-messaging-sw.js, assets/
 ├─ src/
 │  ├─ App.jsx, main.jsx, firebase.js, index.css
 │  ├─ contexts/             AuthContext, CryptoContext, CallContext, ThemeProvider, LanguageContext
 │  ├─ hooks/                useUserSearch
-│  ├─ lib/                  e2e, encryptedFiles, crypto (legacy), zegoToken, notifications, chat-ui, utils, …
+│  ├─ lib/                  e2e, encryptedFiles, crypto (legacy), calls/ (WebRTC), platform, notifications, chat-ui, utils, …
 │  ├─ components/           messenger + chat-* (current UI), AdminPanel, Auth,
-│  │                        CallScreen, StoriesList, info-panel, panel-ui, ProfileSettings,
+│  │                        CallScreen (calls UI), StoriesList, info-panel, panel-ui, ProfileSettings,
 │  │                        people-panels, message-selection, ui/ (shadcn)
 ├─ backend/
-│  ├─ src/                  C++ sources (see §5.2)
+│  ├─ src/                  C++ API + event handlers (see §5.2)
+│  ├─ turn/                 C++ STUN/TURN relay, its Dockerfile and deploy-turn.sh (§5.6)
 │  └─ CMakeLists.txt, Dockerfile, deploy.sh
 ```
 

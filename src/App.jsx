@@ -78,7 +78,15 @@ function AppContent() {
 
     return (
         <>
-            {!currentUser ? <Auth /> : <CryptoProvider><Messenger /></CryptoProvider>}
+            {!currentUser ? <Auth /> : (
+                // Calls are negotiated with the end-to-end keys, so they live inside CryptoProvider.
+                <CryptoProvider>
+                    <CallProvider>
+                        <Messenger />
+                        <CallScreen />
+                    </CallProvider>
+                </CryptoProvider>
+            )}
             <Toaster
                 position="top-center"
                 toastOptions={{
@@ -93,7 +101,7 @@ function AppContent() {
 }
 
 import { CallProvider } from './contexts/CallContext';
-import { CallScreen } from './components/CallScreen.tsx';
+import { CallScreen } from './components/CallScreen';
 import { ErrorBoundary } from './components/ErrorBoundary.jsx';
 import { LanguageProvider } from './contexts/LanguageContext';
 
@@ -103,10 +111,7 @@ function App() {
             <ThemeProvider defaultTheme="system" storageKey="vite-ui-theme">
                 <LanguageProvider>
                     <AuthProvider>
-                        <CallProvider>
-                            <AppContent />
-                            <CallScreen />
-                        </CallProvider>
+                        <AppContent />
                     </AuthProvider>
                 </LanguageProvider>
             </ThemeProvider>

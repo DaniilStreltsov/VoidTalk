@@ -20,4 +20,13 @@ const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app);
 export const storage = getStorage(app);
-export const messaging = getMessaging(app);
+// Web push needs a service worker. Native WebView shells (Android, desktop)
+// have none and deliver push themselves (see lib/platform.ts), so messaging
+// is optional: everything that uses it checks for null.
+let messagingInstance = null;
+try {
+    messagingInstance = getMessaging(app);
+} catch (e) {
+    console.info('Web push is not available here:', e?.code || e?.message || e);
+}
+export const messaging = messagingInstance;

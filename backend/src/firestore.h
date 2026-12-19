@@ -14,6 +14,12 @@ using json = nlohmann::json;
 // ({"name": {"stringValue": "..."}}). Returns "" if missing / not a string.
 std::string getString(const json& fields, const std::string& name);
 
+// Every string in the array `fields[name]` (empty if missing).
+std::vector<std::string> getStringArray(const json& fields, const std::string& name);
+
+// `fields[name]` as a boolean (false if missing or not a boolean).
+bool getBool(const json& fields, const std::string& name);
+
 // True if `fields[name]` is an array containing the string `value`.
 bool arrayContainsString(const json& fields, const std::string& name, const std::string& value);
 

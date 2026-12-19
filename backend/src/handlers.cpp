@@ -2,17 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <cctype>
 #include <cstdio>
 #include <ctime>
 #include <chrono>
 #include <exception>
+#include <sstream>
+
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 
 #include "fcm.h"
 #include "firestore.h"
 #include "storage.h"
 #include "transcode.h"
-#include "zego.h"
 #include "util.h"
 
 namespace vt::handlers {
@@ -76,6 +80,28 @@ struct TempFile {
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
+namespace {
+
+// One push to one user. Clears the stored token when FCM says it is dead.
+void pushToUser(const std::string& uid, const std::string& title, const std::string& body,
+                const std::map<std::string, std::string>& data) {
+  auto user = fs::getDocument("users/" + uid);
+  if (!user) return;
+  const std::string token = fs::getString(*user, "fcmToken");
+  if (token.empty()) return;
+  auto result = fcm::sendToToken(token, title, body, data);
+  if (result == fcm::SendResult::Unregistered) {
+    // Dead token: clear it so we stop trying (the app re-registers on login).
+    fs::updateStringFields("users/" + uid, {{"fcmToken", ""}});
+    logWarn("Removed stale FCM token of user " + uid);
+  }
+}
+
+} // namespace
+
+// calls/{callId} created. One-to-one calls ring the callee; group calls tell
+// every other member that a call started. Only names and ids are sent: the
+// call itself (keys, network addresses) is negotiated end-to-end encrypted.
 void onCallCreated(const json& event) {
   try {
     auto [docPath, call] = createdDocument(event);
@@ -85,42 +111,45 @@ void onCallCreated(const json& event) {
       return;
     }
     const std::string callId = segs[1];
-
     if (fs::getString(call, "type") != "call") return;
-    if (fs::getString(call, "status") != "ringing") return;
+
+    const bool isGroup = fs::getBool(call, "isGroup");
+    const std::string status = fs::getString(call, "status");
+    if (status != (isGroup ? "connected" : "ringing")) return;
     countStat({"calls"});
     if (!pushNotificationsEnabled()) return;
 
-    const std::string calleeId = fs::getString(call, "calleeId");
     const std::string callerId = fs::getString(call, "callerId");
     std::string callerName = fs::getString(call, "callerName");
     if (callerName.empty()) callerName = "Someone";
-    if (calleeId.empty()) return;
-
-    auto user = fs::getDocument("users/" + calleeId);
-    if (!user) return;
-    const std::string token = fs::getString(*user, "fcmToken");
-    if (token.empty()) return;
-
     const std::string callType = fs::getString(call, "callType");
-    const std::string title = callType == "video" ? "Incoming Video Call" : "Incoming Call";
+    const std::map<std::string, std::string> data = {
+        {"type", isGroup ? "group_call" : "call_invite"},
+        {"callId", callId},
+        {"chatId", fs::getString(call, "chatId")},
+        {"callerId", callerId},
+        {"callType", callType},
+    };
 
-    auto result = fcm::sendToToken(token, title, callerName + " is calling you...",
-                                   {
-                                       {"type", "call_invite"},
-                                       {"callId", callId},
-                                       {"chatId", fs::getString(call, "chatId")},
-                                       {"callerId", callerId},
-                                       {"callType", callType},
-                                   });
-
-    if (result == fcm::SendResult::Ok) {
+    if (!isGroup) {
+      const std::string calleeId = fs::getString(call, "calleeId");
+      if (calleeId.empty() || calleeId == callerId) return;
+      pushToUser(calleeId, callType == "video" ? "Incoming Video Call" : "Incoming Call",
+                 callerName + " is calling you...", data);
       logInfo("Call notification sent for " + callId);
-    } else if (result == fcm::SendResult::Unregistered) {
-      // Dead token: clear it so we stop trying (the app re-registers on login).
-      fs::updateStringFields("users/" + calleeId, {{"fcmToken", ""}});
-      logWarn("Removed stale FCM token of user " + calleeId);
+      return;
     }
+
+    std::string groupName = fs::getString(call, "groupName");
+    if (groupName.empty()) groupName = "your group";
+    const std::string title = callType == "video" ? "Video chat started" : "Voice chat started";
+    int sent = 0;
+    for (const auto& uid : fs::getStringArray(call, "members")) {
+      if (uid == callerId || sent >= 50) continue;  // the rules cap members; this is a second guard
+      pushToUser(uid, title, callerName + " started a call in " + groupName, data);
+      ++sent;
+    }
+    logInfo("Group call notifications sent for " + callId + " (" + std::to_string(sent) + ")");
   } catch (const std::exception& e) {
     logError(std::string("onCallCreated failed: ") + e.what());
   }
@@ -187,74 +216,67 @@ void onMessageCreated(const json& event) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-int issueZegoToken(const std::string& uid, const std::string& roomId, json& out) {
-  // Room ids are Firestore ids / generated ids: restrict the alphabet so the
-  // value can be used safely in a document path.
-  bool validRoom = !roomId.empty() && roomId.size() <= 128;
-  for (char c : roomId) {
-    if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-')) validRoom = false;
-  }
-  if (!validRoom) {
-    out = {{"error", "invalid roomId"}};
-    return 400;
-  }
+namespace {
 
-  const std::string appIdStr = getEnv("ZEGO_APP_ID");
-  const std::string secret = getEnv("ZEGO_SERVER_SECRET");
-  if (appIdStr.empty() || secret.empty()) {
-    logError("ZEGO_APP_ID / ZEGO_SERVER_SECRET are not configured");
-    out = {{"error", "calls are not configured"}};
-    return 503;
+std::vector<std::string> splitList(const std::string& s) {
+  std::vector<std::string> out;
+  std::stringstream ss(s);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    item.erase(0, item.find_first_not_of(" \t"));
+    item.erase(item.find_last_not_of(" \t") + 1);
+    if (!item.empty()) out.push_back(item);
   }
+  return out;
+}
 
+std::string hmacSha1Base64(const std::string& key, const std::string& data) {
+  unsigned char mac[EVP_MAX_MD_SIZE];
+  unsigned int len = 0;
+  HMAC(EVP_sha1(), key.data(), static_cast<int>(key.size()),
+       reinterpret_cast<const unsigned char*>(data.data()), data.size(), mac, &len);
+  return base64Encode(std::string(reinterpret_cast<char*>(mac), len));
+}
+
+} // namespace
+
+int issueIceServers(const std::string& uid, json& out) {
   try {
     auto user = fs::getDocument("users/" + uid);
     if (user && fs::getString(*user, "status") == "banned") {
       out = {{"error", "forbidden"}};
       return 403;
     }
-
-    // 1) Group calls use the chat id as the room: must be a participant.
-    bool allowed = false;
-    if (auto chat = fs::getDocument("chats/" + roomId)) {
-      allowed = fs::arrayContainsString(*chat, "participants", uid);
-    }
-    // 2) 1:1 calls: must be caller or callee of a ringing/connected call.
-    if (!allowed) {
-      for (const auto& call : fs::queryEquals("calls", "zegoRoomId", roomId)) {
-        const json& f = call.at("fields");
-        const std::string status = fs::getString(f, "status");
-        if ((fs::getString(f, "callerId") == uid || fs::getString(f, "calleeId") == uid) &&
-            (status == "ringing" || status == "connected")) {
-          allowed = true;
-          break;
-        }
-      }
-    }
-    if (!allowed) {
-      logWarn("Denied call token: user " + uid + " is not part of room " + roomId);
-      out = {{"error", "forbidden"}};
-      return 403;
-    }
-
-    const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                           std::chrono::system_clock::now().time_since_epoch()).count();
-    const std::string zegoUserId = uid + "_" + std::to_string(nowMs);  // unique per session
-    const int64_t validFor = 3 * 3600;                                  // 3 hours
-    const uint32_t appId = static_cast<uint32_t>(std::stoul(appIdStr));
-
-    out = {
-        {"appId", appId},
-        {"token", zego::generateToken04(appId, zegoUserId, secret, validFor, zego::roomPrivilegePayload(roomId))},
-        {"userId", zegoUserId},
-        {"expiresAt", static_cast<int64_t>(std::time(nullptr)) + validFor},
-    };
-    return 200;
   } catch (const std::exception& e) {
-    logError(std::string("issueZegoToken failed: ") + e.what());
+    logError(std::string("issueIceServers: reading user failed: ") + e.what());
     out = {{"error", "internal"}};
     return 500;
   }
+
+  const auto turnUrls = splitList(getEnv("TURN_URLS"));
+  const std::string secret = getEnv("TURN_SECRET");
+  // Without a relay of our own, fall back to a public STUN server (works on most
+  // home networks; calls between two strict NATs then can't connect).
+  auto stunUrls = splitList(getEnv("STUN_URLS"));
+  if (stunUrls.empty() && turnUrls.empty()) stunUrls = {"stun:stun.l.google.com:19302"};
+
+  long ttl = 6 * 3600;
+  try { ttl = std::clamp(std::stol(getEnv("TURN_TTL", "21600")), 600L, 86400L); } catch (...) {}
+
+  json servers = json::array();
+  if (!stunUrls.empty()) servers.push_back({{"urls", stunUrls}});
+  if (!turnUrls.empty()) {
+    if (secret.size() < 16) {
+      logError("TURN_URLS is set but TURN_SECRET is missing or too short");
+    } else {
+      // TURN REST credentials (same scheme as coturn's use-auth-secret):
+      // username "<expiry>:<uid>", password base64(HMAC-SHA1(secret, username)).
+      const std::string username = std::to_string(static_cast<long>(std::time(nullptr)) + ttl) + ":" + uid;
+      servers.push_back({{"urls", turnUrls}, {"username", username}, {"credential", hmacSha1Base64(secret, username)}});
+    }
+  }
+  out = {{"iceServers", servers}, {"ttl", ttl}};
+  return 200;
 }
 
 } // namespace vt::handlers

@@ -32,6 +32,23 @@ std::string getString(const json& fields, const std::string& name) {
   return sv->get<std::string>();
 }
 
+std::vector<std::string> getStringArray(const json& fields, const std::string& name) {
+  std::vector<std::string> out;
+  if (!fields.is_object() || !fields.contains(name)) return out;
+  const json& arr = fields.at(name);
+  if (!arr.is_object() || !arr.contains("arrayValue")) return out;
+  for (const auto& v : arr.at("arrayValue").value("values", json::array())) {
+    if (v.is_object() && v.contains("stringValue")) out.push_back(v.at("stringValue").get<std::string>());
+  }
+  return out;
+}
+
+bool getBool(const json& fields, const std::string& name) {
+  if (!fields.is_object() || !fields.contains(name)) return false;
+  const json& v = fields.at(name);
+  return v.is_object() && v.contains("booleanValue") && v.at("booleanValue").is_boolean() && v.at("booleanValue").get<bool>();
+}
+
 bool arrayContainsString(const json& fields, const std::string& name, const std::string& value) {
   if (!fields.is_object() || !fields.contains(name)) return false;
   const json& arr = fields.at(name);

@@ -81,28 +81,20 @@ int main() {
       jsonReply(res, 200, {{"status", "ok"}, {"service", "voidtalk-backend"}, {"role", role}});
     });
 
-    // Call token for ZEGOCLOUD. Requires a Firebase ID token:
+    // STUN/TURN servers for calls. Requires a Firebase ID token:
     //   Authorization: Bearer <await auth.currentUser.getIdToken()>
-    //   body: {"roomId": "..."}
-    server.Post("/api/zego-token", [&](const httplib::Request& req, httplib::Response& res) {
+    server.Post("/api/ice-servers", [&](const httplib::Request& req, httplib::Response& res) {
       std::string err;
       auto uid = vt::firebase_auth::verifyIdToken(
           vt::firebase_auth::bearerToken(req.get_header_value("Authorization")), err);
       if (!uid) {
         // Log only the reason (never the token itself).
-        vt::logError("zego-token rejected: " + (err.empty() ? std::string("no bearer token") : err));
+        vt::logError("ice-servers rejected: " + (err.empty() ? std::string("no bearer token") : err));
         jsonReply(res, 401, {{"error", "unauthenticated"}});
         return;
       }
-      std::string roomId;
-      try {
-        roomId = json::parse(req.body).value("roomId", "");
-      } catch (...) {
-        jsonReply(res, 400, {{"error", "invalid json"}});
-        return;
-      }
       json out;
-      int status = vt::handlers::issueZegoToken(*uid, roomId, out);
+      int status = vt::handlers::issueIceServers(*uid, out);
       res.set_header("Cache-Control", "no-store");
       jsonReply(res, status, out);
     });

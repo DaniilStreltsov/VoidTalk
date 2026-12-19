@@ -1,354 +1,390 @@
-import React, { useEffect, useRef } from 'react';
-import { useCall } from '../contexts/CallContext';
-import { Phone, PhoneOff } from 'lucide-react';
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import { CallerAvatar } from "@/components/ui/caller-avatar";
-import { CallActionButton } from "@/components/ui/call-action-button";
-import { useAuth } from '../contexts/AuthContext';
-import { ZegoUIKitPrebuilt } from '@zegocloud/zego-uikit-prebuilt';
-import toast from 'react-hot-toast';
-import { getZegoToken } from '../lib/zegoToken';
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ChevronDown, Lock, Mic, MicOff, Phone, PhoneOff, ScreenShare, ScreenShareOff, SwitchCamera, Users, Video, VideoOff, Volume2, X,
+} from 'lucide-react'
+import { useCall, type Participant } from '../contexts/CallContext'
+import { useLanguage } from '../contexts/LanguageContext'
+import { platform } from '../lib/platform'
+import { cn } from '@/lib/utils'
+
+// ─── Small building blocks ───────────────────────────────────────────────────
+
+function VideoView({ stream, mirror, className, contain }: { stream: MediaStream; mirror?: boolean; className?: string; contain?: boolean }) {
+  const ref = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    el.srcObject = stream
+    el.play().catch(() => {})
+  }, [stream])
+  return (
+    <video
+      ref={ref}
+      autoPlay
+      playsInline
+      muted // audio plays from CallProvider's <audio> elements
+      className={cn('h-full w-full', contain ? 'object-contain' : 'object-cover', mirror && '-scale-x-100', className)}
+    />
+  )
+}
+
+function hasVideo(p?: Participant | null): boolean {
+  return !!p && p.cam && !!p.stream?.getVideoTracks().some((t) => t.readyState === 'live')
+}
+
+function Avatar({ name, photoURL, size, className }: { name: string; photoURL: string | null; size: number; className?: string }) {
+  const initials = (name || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase()
+  return (
+    <div
+      className={cn('flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-gradient-to-br from-sky-500 to-indigo-600 font-semibold text-white', className)}
+      style={{ width: size, height: size, fontSize: size * 0.36 }}
+    >
+      {photoURL ? <img src={photoURL} alt="" className="h-full w-full object-cover" draggable={false} /> : initials}
+    </div>
+  )
+}
+
+function ControlButton({ icon, label, onClick, active, danger, accept, big }: {
+  icon: React.ReactNode; label: string; onClick: () => void; active?: boolean; danger?: boolean; accept?: boolean; big?: boolean
+}) {
+  return (
+    <button onClick={onClick} className="group flex w-[72px] flex-col items-center gap-1.5 select-none" aria-label={label}>
+      <span
+        className={cn(
+          'flex items-center justify-center rounded-full transition-all active:scale-95',
+          big ? 'size-[68px]' : 'size-14',
+          danger ? 'bg-[#f2474b] text-white hover:bg-[#ff5a5e]'
+            : accept ? 'bg-[#3fc35a] text-white hover:bg-[#4fd36a]'
+              : active ? 'bg-white text-[#17212b] hover:bg-white/90'
+                : 'bg-white/15 text-white backdrop-blur-md hover:bg-white/25',
+        )}
+      >
+        {icon}
+      </span>
+      <span className="text-[12px] leading-tight text-white/85">{label}</span>
+    </button>
+  )
+}
+
+type Tr = (en: string, ru: string) => string
+
+function useTr(): Tr {
+  const { lang } = useLanguage() as any
+  const ru = lang === 'RU'
+  return (en: string, rus: string) => (ru ? rus : en)
+}
+
+// ─── Main screen ─────────────────────────────────────────────────────────────
 
 export function CallScreen() {
-    const {
-        callStatus, callData, endCall, answerCall, zegoRoomId, isMinimized, setIsMinimized, groupCallMembers
-    } = useCall() as any;
-    const { currentUser } = useAuth() as any;
+  const call = useCall()
+  const tr = useTr()
+  const { callStatus, callData, isMinimized } = call
 
-    const zegoContainerRef = useRef<HTMLDivElement>(null);
-    const joinedRef = useRef<boolean>(false);
-    // Read the latest values without re-running the join effect: callData and
-    // currentUser change during a call (Firestore updates), and re-running the
-    // effect would tear down and rejoin the Zego room mid-call.
-    const callDataRef = useRef(callData);
-    const currentUserRef = useRef(currentUser);
-    const endCallRef = useRef(endCall);
-    callDataRef.current = callData;
-    currentUserRef.current = currentUser;
-    endCallRef.current = endCall;
+  if (callStatus === 'idle' || !callData) return <GroupInviteCard />
+  if (isMinimized) return null
 
-    // Fetch the call token while the call is still ringing, so joining is instant.
-    useEffect(() => {
-        if (zegoRoomId && callStatus !== 'idle') {
-            getZegoToken(zegoRoomId).catch(() => { /* retried on join */ });
-        }
-    }, [zegoRoomId, callStatus]);
+  return (
+    <div className="fixed inset-0 z-[100] flex flex-col overflow-hidden bg-[#0e1621] text-white animate-in fade-in duration-200">
+      {callData.isGroup ? <GroupCall tr={tr} /> : <DirectCall tr={tr} />}
+    </div>
+  )
+}
 
-    useEffect(() => {
-        if (callStatus === 'connected' && zegoContainerRef.current && !joinedRef.current) {
-            joinedRef.current = true;
-            let zpInstance: any = null;
-            let isDestroying = false;
+// ─── 1:1 ─────────────────────────────────────────────────────────────────────
 
-            const joinZegoRoom = async (element: HTMLDivElement) => {
-                // SECURITY: the token is signed by the backend, which checks that
-                // this user belongs to the call. The Zego ServerSecret is no
-                // longer shipped to the browser.
-                let zegoAuth;
-                try {
-                    zegoAuth = await getZegoToken(zegoRoomId);
-                } catch (err) {
-                    console.error('[CallScreen] Could not get call token:', err);
-                    toast.error("Could not connect the call. Please try again.");
-                    return;
-                }
-                if (isDestroying) return; // call ended while we were waiting
+function DirectCall({ tr }: { tr: Tr }) {
+  const c = useCall()
+  const { callStatus, callData, participants, endReason } = c
+  const [showKey, setShowKey] = useState(false)
+  const [swap, setSwap] = useState(false)
+  const remote = participants.find((p) => !p.isLocal) || null
+  const me = participants.find((p) => p.isLocal) || null
+  const remoteVideo = hasVideo(remote)
+  const localVideo = !!c.localPreview && c.camOn
+  const incoming = callStatus === 'ringing' && callData!.type === 'incoming'
+  const isVideoCall = callData!.callType === 'video'
 
-                const kitToken = ZegoUIKitPrebuilt.generateKitTokenForProduction(
-                    zegoAuth.appId,
-                    zegoAuth.token,
-                    zegoRoomId,
-                    zegoAuth.userId,
-                    currentUserRef.current?.displayName || currentUserRef.current?.phoneNumber || 'User'
-                );
+  let status: string
+  if (callStatus === 'ended') status = endReason ? translateReason(endReason, tr) : tr('Call ended', 'Звонок завершён')
+  else if (incoming) status = isVideoCall ? tr('Incoming video call', 'Входящий видеозвонок') : tr('Incoming call', 'Входящий звонок')
+  else if (callStatus === 'ringing') status = tr('Ringing…', 'Вызов…')
+  else if (callStatus === 'connecting') status = tr('Connecting…', 'Соединение…')
+  else if (remote?.connection === 'reconnecting') status = tr('Reconnecting…', 'Переподключение…')
+  else status = c.formatDuration(c.callDuration)
 
-                // Create instance object from kit token.
-                const zp = ZegoUIKitPrebuilt.create(kitToken);
-                zpInstance = zp;
+  // Big view: the other person's video (or yours when swapped); small: the other one.
+  const meVideo = localVideo && me ? { ...me, stream: c.localPreview } : null
+  const remoteV = remoteVideo ? remote : null
+  const big = swap ? (meVideo || remoteV) : (remoteV || null)
+  const small = big === remoteV ? meVideo : big === meVideo ? remoteV : meVideo
 
-                // Pre-check hardware to prevent Zego crash on missing webcam/mic/speaker
-                // AVOID INJECTING ASYNC PROMISES (`enumerateDevices()`) HERE ON IOS SAFARI! 
-                // Awaiting anything forces Safari to discard the original user gesture from the "Answer Call" button.
-                // When Zego subsequently attempts `getUserMedia()`, Safari will silently deny it and crash the layout to gray.
-                let hasVideo = true;
-                let hasAudio = true;
+  return (
+    <>
+      {/* Background: video, or a soft blurred avatar like Telegram */}
+      {big && big.stream ? (
+        <div className="absolute inset-0 bg-black">
+          <VideoView stream={big.stream} mirror={big.isLocal && !c.screenOn} contain={big.screen} />
+        </div>
+      ) : (
+        <div className="absolute inset-0 bg-gradient-to-b from-[#20354d] via-[#162638] to-[#0e1621]">
+          {callData!.callerPhotoURL && (
+            <img src={callData!.callerPhotoURL} alt="" className="absolute inset-0 h-full w-full scale-125 object-cover opacity-25 blur-3xl" />
+          )}
+        </div>
+      )}
+      <div className="pointer-events-none absolute inset-x-0 top-0 h-40 bg-gradient-to-b from-black/50 to-transparent" />
+      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-56 bg-gradient-to-t from-black/60 to-transparent" />
 
-                const isMobileBrowser = /Mobile|Android|iP(hone|od|ad)/i.test(navigator.userAgent);
-
-                const menuButtons = [
-                    'toggleMicrophoneButton',
-                    'toggleCameraButton',
-                    'switchAudioOutputButton'
-                ];
-
-                if (!isMobileBrowser) {
-                    menuButtons.push('toggleScreenSharingButton');
-                }
-
-                if (hasVideo) menuButtons.push('switchCameraButton');
-
-                // start the call
-                zp.joinRoom({
-                    container: element,
-                    sharedLinks: [],
-                    scenario: {
-                        mode: callDataRef.current?.isGroup ? ZegoUIKitPrebuilt.GroupCall : ZegoUIKitPrebuilt.OneONoneCall,
-                    },
-                    showPreJoinView: false,
-                    showLeaveRoomConfirmDialog: false,
-                    showRoomTimer: false,
-                    showTextChat: false,
-                    showUserList: false,
-                    showRoomDetailsButton: false,
-                    layout: "Sidebar", // Permits focal pinning directly native to the Web SDK
-                    bottomMenuBarConfig: {
-                        buttons: menuButtons,
-                    },
-                    useSpeakerWhenJoining: callDataRef.current?.callType === 'video',
-                    showLeavingView: false,
-                    turnOnMicrophoneWhenJoining: hasAudio,
-                    turnOnCameraWhenJoining: callDataRef.current?.callType === 'video' && hasVideo,
-                    showMyCameraToggleButton: true,
-                    showMyMicrophoneToggleButton: true,
-                    onLeaveRoom: () => {
-                        // Only tear down the Firebase call structure natively if 
-                        // the user specifically clicked the Zego "End Call" button, 
-                        // NOT if the component is just unmounting during a page refresh!
-                        if (!isDestroying) {
-                            setTimeout(() => {
-                                endCallRef.current();
-                            }, 1500); // 1.5s delay defers React's unmount execution, enabling Zego's asynchronous native `this.tracer` DOM timeouts to fire flawlessly!
-                        }
-                    }
-                });
-            };
-
-            joinZegoRoom(zegoContainerRef.current);
-
-            return () => {
-                isDestroying = true;
-                if (zpInstance) {
-                    // Extracting the third-party destruction script out of VoidTalk's synchronous 
-                    // React commit phase. If Zego's internal telemetry objects (`this.tracer`) are null, 
-                    // natively unmounting crashes the entire page. This defers it into the event loop safely.
-                    setTimeout(() => {
-                        try {
-                            zpInstance.destroy();
-                        } catch (e) {
-                            console.warn("Handled Zego destruction leak:", e);
-                        }
-                    }, 0);
-                }
-                joinedRef.current = false;
-            };
-        }
-    }, [callStatus, zegoRoomId]);
-
-    // Timer logic
-    const [callDuration, setCallDuration] = React.useState(0);
-
-    useEffect(() => {
-        let interval: NodeJS.Timeout;
-        if (callStatus === 'connected') {
-            interval = setInterval(() => {
-                setCallDuration(prev => prev + 1);
-            }, 1000);
-        } else {
-            setCallDuration(0);
-        }
-        return () => clearInterval(interval);
-    }, [callStatus]);
-
-    // Keep mobile device awake natively during active calls
-    useEffect(() => {
-        let wakeLock: any = null;
-
-        const requestWakeLock = async () => {
-            try {
-                if ('wakeLock' in navigator) {
-                    wakeLock = await (navigator as any).wakeLock.request('screen');
-                }
-            } catch (err) {
-                console.warn("Wake lock failed or prevented by battery policy", err);
-            }
-        };
-
-        const handleVisibilityChange = () => {
-            if (wakeLock !== null && document.visibilityState === 'visible') {
-                requestWakeLock();
-            }
-        };
-
-        if (callStatus === 'connected') {
-            requestWakeLock();
-            document.addEventListener('visibilitychange', handleVisibilityChange);
-        }
-
-        return () => {
-            document.removeEventListener('visibilitychange', handleVisibilityChange);
-            if (wakeLock) {
-                wakeLock.release().catch(() => { });
-                wakeLock = null;
-            }
-        };
-    }, [callStatus]);
-
-    if (callStatus === 'idle' || !callData) return null;
-
-    const isIncoming = callStatus === 'ringing' && callData.type === 'incoming';
-    const isOutgoing = callStatus === 'ringing' && callData.type === 'outgoing';
-
-    const callerName = callData.callerName || 'Unknown';
-    const callerAvatar = callData.callerPhotoURL;
-
-    const formatDuration = (seconds: number) => {
-        const m = Math.floor(seconds / 60).toString().padStart(2, '0');
-        const s = (seconds % 60).toString().padStart(2, '0');
-        return `${m}:${s}`;
-    };
-
-    // If minimized, CallScreen ONLY provides the invisible Zego container while Messenger handles the actual blue banner UI.
-    return (
-        <div
-            className={
-                isMinimized
-                    ? "fixed bottom-0 right-0 w-[1px] h-[1px] opacity-0 pointer-events-none z-[-1]"
-                    : "fixed inset-0 z-[100] flex flex-col items-center justify-center bg-black/95 text-white backdrop-blur-md animate-in fade-in zoom-in duration-300 overflow-hidden"
-            }
+      {/* Top bar */}
+      <div className="relative z-10 flex items-center justify-between px-3 pt-[max(env(safe-area-inset-top),12px)]">
+        <button onClick={() => c.setIsMinimized(true)} className="flex size-10 items-center justify-center rounded-full hover:bg-white/10" aria-label={tr('Minimize', 'Свернуть')}>
+          <ChevronDown className="size-6" />
+        </button>
+        <button
+          onClick={() => c.emojiKey && setShowKey(true)}
+          className="flex items-center gap-1.5 rounded-full bg-black/25 px-3 py-1.5 text-[13px] backdrop-blur-md hover:bg-black/35"
         >
-            {/* The Invisible Container for Minimized Zego audio flowing */}
-            <div
-                ref={zegoContainerRef}
-                className={
-                    callStatus === 'connected'
-                        ? (isMinimized ? "absolute w-full h-full" : "absolute inset-0 w-full h-full z-50 bg-zinc-900")
-                        : "hidden"
-                }
-            />
+          <Lock className="size-3.5" />
+          {c.emojiKey ? <span className="tracking-[0.2em]">{c.emojiKey.join('')}</span> : <span>{tr('End-to-end encrypted', 'Сквозное шифрование')}</span>}
+        </button>
+        <div className="size-10" />
+      </div>
 
-            {/* Modern VoidTalk Ringing UI Layer (Only visible when full-screen and ringing) */}
-            {!isMinimized && callStatus === 'ringing' && (
-                <div className="absolute inset-0 flex h-full flex-col items-center justify-between bg-background overflow-hidden animate-in fade-in duration-300">
-                    {/* Subtle ambient glow */}
-                    <div className="pointer-events-none absolute inset-0">
-                        <div className="absolute left-1/2 top-1/4 h-80 w-80 -translate-x-1/2 -translate-y-1/2 rounded-full bg-call-accept/10 blur-[120px]" />
-                    </div>
-
-                    {/* Minimize toggle at top left - keep our functionality while using new style */}
-                    <button
-                        onClick={() => setIsMinimized(true)}
-                        className="absolute top-6 left-6 z-[60] bg-white/10 hover:bg-white/20 text-white px-4 py-2 rounded-full transition-all flex items-center gap-2"
-                    >
-                        <span className="text-sm font-bold tracking-wide">⤢ Minimize</span>
-                    </button>
-
-                    {/* Top section: Label */}
-                    <div className="relative z-10 flex flex-col items-center gap-2 pt-14 animate-[slide-up-fade_0.5s_ease-out]">
-                        <span className="inline-flex items-center gap-1.5 rounded-full bg-call-accept/10 px-3 py-1 text-xs font-medium tracking-wide text-call-accept">
-                            <span className="relative flex h-2 w-2">
-                                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-call-accept opacity-75"></span>
-                                <span className="relative inline-flex h-2 w-2 rounded-full bg-call-accept"></span>
-                            </span>
-                            {isIncoming ? 'Incoming Call' : 'Calling...'}
-                        </span>
-                    </div>
-
-                    {/* Center: Avatar and name */}
-                    <div className="relative z-[50] flex flex-col items-center gap-6 animate-[slide-up-fade_0.7s_ease-out] mt-16 md:mt-0">
-                        {callData.isGroup ? (
-                            <div className="flex items-center justify-center -space-x-6">
-                                {(groupCallMembers.length > 0 ? groupCallMembers : [{ uid: 'caller', photoURL: callerAvatar, name: callerName }]).slice(0, 3).map((m: any, i: number) => (
-                                    <div key={m.uid} style={{ zIndex: 50 - i }} className="relative rounded-full border-4 border-background bg-background shadow-2xl">
-                                        <CallerAvatar src={m.photoURL} alt={m.name || 'User'} size="md" pulse={i === 0 && isIncoming} />
-                                    </div>
-                                ))}
-                                {groupCallMembers.length > 3 && (
-                                    <div style={{ zIndex: 40 }} className="relative flex h-24 w-24 items-center justify-center rounded-full border-4 border-background bg-zinc-800 text-2xl font-bold text-white shadow-2xl ring-2 ring-call-accept/20 ring-offset-2 ring-offset-background">
-                                        +{groupCallMembers.length - 3}
-                                    </div>
-                                )}
-                            </div>
-                        ) : (
-                            <CallerAvatar src={callerAvatar} alt={callerName} size="lg" pulse />
-                        )}
-
-                        <div className="flex flex-col items-center gap-1">
-                            <h2 className="text-3xl font-semibold text-foreground text-balance text-center">
-                                {callerName}
-                            </h2>
-                            <p className="text-muted-foreground text-lg">
-                                {callData.callType === 'video' ? 'Video call' : 'Audio call'}
-                            </p>
-                        </div>
-                    </div>
-
-                    {/* Bottom: Accept / Decline buttons only */}
-                    <div className="relative z-[60] flex items-center justify-center gap-16 pb-14 mt-auto md:mb-16 animate-[slide-up-fade_0.9s_ease-out]">
-                        {isIncoming && (
-                            <CallActionButton
-                                icon={<PhoneOff className="h-7 w-7" />}
-                                label="Decline"
-                                variant="decline"
-                                size="lg"
-                                onClick={endCall}
-                            />
-                        )}
-                        {!isIncoming && (
-                            <CallActionButton
-                                icon={<PhoneOff className="h-7 w-7" />}
-                                label="Cancel"
-                                variant="decline"
-                                size="lg"
-                                onClick={endCall}
-                            />
-                        )}
-                        {isIncoming && (
-                            <CallActionButton
-                                icon={<Phone className="h-7 w-7" />}
-                                label="Accept"
-                                variant="accept"
-                                size="lg"
-                                onClick={answerCall}
-                            />
-                        )}
-                    </div>
-                </div>
+      {/* Name + status: over the avatar, or compact over video */}
+      {big ? (
+        <div className="relative z-10 mt-2 text-center">
+          <div className="text-lg font-semibold drop-shadow">{callData!.callerName}</div>
+          <div className="text-sm text-white/80 drop-shadow">{status}</div>
+        </div>
+      ) : (
+        <div className="relative z-10 flex flex-1 flex-col items-center justify-center gap-5 px-6 pb-10">
+          <div className="relative">
+            {(callStatus === 'ringing' || callStatus === 'connecting') && (
+              <>
+                <span className="absolute inset-0 animate-ping rounded-full bg-white/10 [animation-duration:2s]" />
+                <span className="absolute -inset-4 rounded-full border border-white/10" />
+              </>
             )}
+            <div className={cn('rounded-full transition-shadow', remote?.speaking && 'shadow-[0_0_0_4px_rgba(255,255,255,0.35)]')}>
+              <Avatar name={callData!.callerName} photoURL={callData!.callerPhotoURL} size={136} />
+            </div>
+          </div>
+          <div className="text-center">
+            <div className="text-[26px] font-semibold leading-tight">{callData!.callerName}</div>
+            <div className="mt-1 text-[15px] text-white/75">{status}</div>
+          </div>
+          {remote && !remote.mic && callStatus === 'connected' && (
+            <div className="flex items-center gap-1.5 rounded-full bg-black/30 px-3 py-1 text-[13px] text-white/85">
+              <MicOff className="size-3.5" /> {tr(`${callData!.callerName}'s microphone is off`, 'Микрофон собеседника выключен')}
+            </div>
+          )}
+        </div>
+      )}
 
-            {/* Zego Minimize Toggle (Full Screen mode only) */}
-            {!isMinimized && callStatus === 'connected' && (
-                <div className="absolute top-6 left-6 z-[999] flex gap-4">
-                    <button
-                        onClick={() => setIsMinimized(true)}
-                        className="bg-black/40 hover:bg-black/60 backdrop-blur-md text-white px-5 py-2.5 rounded-full transition-all shadow-xl border border-white/20 select-none cursor-pointer flex items-center gap-2"
-                    >
-                        <span className="text-sm font-semibold tracking-wide flex items-center gap-2 pointer-events-none">⤢ Minimize to Chat</span>
-                    </button>
+      {big && <div className="flex-1" />}
 
-                    <button
-                        onClick={endCall}
-                        className="bg-red-500 hover:bg-red-600 backdrop-blur-md text-white px-6 py-2.5 rounded-full transition-all shadow-[0_0_20px_rgba(239,68,68,0.4)] border border-red-400 select-none cursor-pointer flex items-center gap-2"
-                    >
-                        <PhoneOff className="w-4 h-4 pointer-events-none" fill="currentColor" />
-                        <span className="text-sm font-semibold tracking-wide pointer-events-none">End Call</span>
-                    </button>
-                </div>
-            )}
+      {/* Picture-in-picture (tap to swap) */}
+      {small && small.stream && (
+        <button
+          onClick={() => setSwap((s) => !s)}
+          className="absolute bottom-40 right-4 z-20 h-44 w-28 overflow-hidden rounded-2xl bg-black shadow-2xl ring-1 ring-white/15 md:bottom-36 md:h-48 md:w-36"
+        >
+          <VideoView stream={small.stream} mirror={small.isLocal && !c.screenOn} />
+        </button>
+      )}
 
-            {/* Zego Add Participant Trigger (Full Screen Group mode only) */}
-            {!isMinimized && callStatus === 'connected' && callData?.isGroup && (
-                <div className="absolute top-6 right-6 z-[999] flex gap-4">
-                    <button
-                        onClick={() => {
-                            setIsMinimized(true);
-                            toast("Minimized! You can add members from Group Settings.", { icon: '👥' });
-                        }}
-                        className="bg-primary/90 hover:bg-primary border border-primary-foreground/20 backdrop-blur-md text-primary-foreground px-5 py-2.5 rounded-full transition-all shadow-xl select-none cursor-pointer flex items-center gap-2"
-                    >
-                        <span className="text-sm font-semibold tracking-wide flex items-center gap-2 pointer-events-none">+ Add Participant</span>
-                    </button>
-                </div>
-            )}
-        </div >
-    );
+      {/* Controls */}
+      <div className="relative z-10 pb-[max(env(safe-area-inset-bottom),24px)] pt-4">
+        {callStatus === 'ended' ? (
+          <div className="h-[92px]" />
+        ) : incoming ? (
+          <div className="flex items-start justify-center gap-16">
+            <ControlButton big danger icon={<PhoneOff className="size-7" />} label={tr('Decline', 'Отклонить')} onClick={() => c.endCall()} />
+            <ControlButton big accept icon={isVideoCall ? <Video className="size-7" /> : <Phone className="size-7" />} label={tr('Accept', 'Принять')} onClick={() => c.answerCall()} />
+          </div>
+        ) : (
+          <MediaControls tr={tr} />
+        )}
+      </div>
+
+      {showKey && c.emojiKey && (
+        <div className="absolute inset-0 z-30 flex items-center justify-center bg-black/60 p-6 backdrop-blur-sm" onClick={() => setShowKey(false)}>
+          <div className="w-full max-w-xs rounded-3xl bg-[#17212b] p-6 text-center shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="text-[44px] tracking-[0.15em]">{c.emojiKey.join('')}</div>
+            <div className="mt-3 text-base font-semibold">{tr('This call is end-to-end encrypted', 'Звонок защищён сквозным шифрованием')}</div>
+            <p className="mt-2 text-sm text-white/70">
+              {tr(`If ${callData!.callerName} sees the same emoji, nobody can listen in on this call.`,
+                'Если собеседник видит те же эмодзи, никто не может подслушать этот звонок.')}
+            </p>
+            <button onClick={() => setShowKey(false)} className="mt-5 w-full rounded-xl bg-white/10 py-2.5 text-sm font-medium hover:bg-white/15">OK</button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+function translateReason(reason: string, tr: Tr): string {
+  const map: Record<string, string> = {
+    'Call ended': 'Звонок завершён', 'Call declined': 'Звонок отклонён', 'Line busy': 'Линия занята',
+    'No answer': 'Нет ответа', 'Call canceled': 'Звонок отменён',
+  }
+  return tr(reason, map[reason] || reason)
+}
+
+function MediaControls({ tr, compact }: { tr: Tr; compact?: boolean }) {
+  const c = useCall()
+  const mobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+  const [speaker, setSpeaker] = useState(c.callData?.callType === 'video')
+  return (
+    <div className={cn('mx-auto flex max-w-md flex-wrap items-start justify-center', compact ? 'gap-2' : 'gap-3 sm:gap-5')}>
+      {platform.canSwitchSpeaker() && (
+        <ControlButton
+          active={speaker}
+          icon={<Volume2 className="size-6" />}
+          label={tr('Speaker', 'Динамик')}
+          onClick={() => { platform.setSpeaker(!speaker); setSpeaker(!speaker) }}
+        />
+      )}
+      <ControlButton
+        active={c.camOn && !c.screenOn}
+        icon={c.camOn && !c.screenOn ? <Video className="size-6" /> : <VideoOff className="size-6" />}
+        label={tr('Video', 'Видео')}
+        onClick={() => c.toggleCam()}
+      />
+      {mobile && c.camOn && !c.screenOn && (
+        <ControlButton icon={<SwitchCamera className="size-6" />} label={tr('Flip', 'Камера')} onClick={() => c.flipCamera()} />
+      )}
+      {platform.canShareScreen() && (
+        <ControlButton
+          active={c.screenOn}
+          icon={c.screenOn ? <ScreenShareOff className="size-6" /> : <ScreenShare className="size-6" />}
+          label={tr('Screen', 'Экран')}
+          onClick={() => c.toggleScreen()}
+        />
+      )}
+      <ControlButton
+        active={!c.micOn}
+        icon={c.micOn ? <Mic className="size-6" /> : <MicOff className="size-6" />}
+        label={c.micOn ? tr('Mute', 'Микрофон') : tr('Unmute', 'Включить')}
+        onClick={() => c.toggleMic()}
+      />
+      <ControlButton danger icon={<PhoneOff className="size-6" />} label={c.callData?.isGroup ? tr('Leave', 'Выйти') : tr('End', 'Завершить')} onClick={() => c.endCall()} />
+    </div>
+  )
+}
+
+// ─── Group ───────────────────────────────────────────────────────────────────
+
+function GroupCall({ tr }: { tr: Tr }) {
+  const c = useCall()
+  const { participants, callData, callStatus } = c
+  const [pinned, setPinned] = useState<string | null>(null)
+  const pinnedP = participants.find((p) => p.uid === pinned) || null
+  const shown = pinnedP ? [pinnedP] : participants
+  const n = shown.length
+  const cols = n <= 1 ? 'grid-cols-1' : n <= 4 ? 'grid-cols-2' : 'grid-cols-2 md:grid-cols-3'
+  const alone = participants.length <= 1
+
+  return (
+    <>
+      <div className="flex items-center gap-2 px-3 pb-2 pt-[max(env(safe-area-inset-top),12px)]">
+        <button onClick={() => c.setIsMinimized(true)} className="flex size-10 items-center justify-center rounded-full hover:bg-white/10" aria-label={tr('Minimize', 'Свернуть')}>
+          <ChevronDown className="size-6" />
+        </button>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[17px] font-semibold">{callData!.groupName || callData!.callerName}</div>
+          <div className="flex items-center gap-1.5 text-[13px] text-white/60">
+            <Lock className="size-3" />
+            {callStatus === 'connecting'
+              ? tr('Connecting…', 'Соединение…')
+              : `${participants.length} ${tr(participants.length === 1 ? 'participant' : 'participants', 'участн.')} · ${c.formatDuration(c.callDuration)}`}
+          </div>
+        </div>
+      </div>
+
+      <div className="relative flex-1 overflow-y-auto px-2 pb-2">
+        {alone && callStatus === 'connected' && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-6 z-10 text-center text-sm text-white/60">
+            <Users className="mx-auto mb-2 size-7 opacity-60" />
+            {tr('Waiting for others to join…', 'Ждём остальных участников…')}
+          </div>
+        )}
+        <div className={cn('mx-auto grid h-full auto-rows-fr gap-2', cols, n === 1 && 'max-w-3xl')}>
+          {shown.map((p) => (
+            <Tile key={p.uid} p={p} tr={tr} onClick={() => setPinned(pinned === p.uid ? null : p.uid)} mirror={p.isLocal && !c.screenOn} />
+          ))}
+        </div>
+      </div>
+
+      <div className="pb-[max(env(safe-area-inset-bottom),20px)] pt-3">
+        <MediaControls tr={tr} compact />
+      </div>
+    </>
+  )
+}
+
+function Tile({ p, tr, onClick, mirror }: { p: Participant; tr: Tr; onClick: () => void; mirror: boolean }) {
+  const video = hasVideo(p)
+  return (
+    <button
+      onClick={onClick}
+      className={cn(
+        'relative min-h-[140px] overflow-hidden rounded-2xl bg-[#1c2733] text-left transition-shadow',
+        p.speaking ? 'ring-[3px] ring-[#4ade80]' : 'ring-0',
+      )}
+    >
+      {video && p.stream ? (
+        <VideoView stream={p.stream} mirror={mirror} contain={p.screen} />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center">
+          <Avatar name={p.name} photoURL={p.photoURL} size={84} className={cn(p.speaking && 'shadow-[0_0_0_4px_rgba(74,222,128,0.45)]')} />
+        </div>
+      )}
+      <div className="absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-black/70 to-transparent px-3 pb-2 pt-6 text-[13px] font-medium">
+        {!p.mic && <MicOff className="size-3.5 text-[#f2474b]" />}
+        <span className="truncate">{p.isLocal ? tr('You', 'Вы') : p.name}</span>
+        {p.screen && <ScreenShare className="ml-auto size-3.5 text-white/70" />}
+      </div>
+      {!p.isLocal && p.connection !== 'connected' && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/50 text-sm text-white/80">
+          {p.connection === 'failed' ? tr('Connection failed', 'Нет соединения') : p.connection === 'reconnecting' ? tr('Reconnecting…', 'Переподключение…') : tr('Connecting…', 'Соединение…')}
+        </div>
+      )}
+    </button>
+  )
+}
+
+// ─── "Voice chat started" card (group calls don't ring) ──────────────────────
+
+function GroupInviteCard() {
+  const c = useCall()
+  const tr = useTr()
+  const g = c.groupInvite
+  const video = g?.callType === 'video'
+  const count = g?.joined.length ?? 0
+  const label = useMemo(() => (video ? tr('Video chat', 'Видеочат') : tr('Voice chat', 'Голосовой чат')), [video, tr])
+  if (!g) return null
+  return (
+    <div className="fixed left-1/2 top-3 z-[100] w-[min(92vw,380px)] -translate-x-1/2 animate-in slide-in-from-top-4 fade-in duration-300">
+      <div className="flex items-center gap-3 rounded-2xl border border-border/60 bg-card p-3 text-foreground shadow-2xl">
+        <div className="flex size-11 shrink-0 items-center justify-center rounded-full bg-[#3fc35a] text-white">
+          {video ? <Video className="size-5" /> : <Phone className="size-5" />}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-[15px] font-semibold">{g.groupName}</div>
+          <div className="truncate text-[13px] text-muted-foreground">
+            {label} · {g.callerName}{count > 1 ? ` +${count - 1}` : ''}
+          </div>
+        </div>
+        <button onClick={() => c.joinGroupCall(g.callId)} className="rounded-full bg-primary px-4 py-1.5 text-sm font-semibold text-primary-foreground hover:bg-primary/90">
+          {tr('Join', 'Войти')}
+        </button>
+        <button onClick={c.dismissGroupInvite} className="flex size-8 items-center justify-center rounded-full text-muted-foreground hover:bg-accent" aria-label={tr('Dismiss', 'Скрыть')}>
+          <X className="size-4" />
+        </button>
+      </div>
+    </div>
+  )
 }

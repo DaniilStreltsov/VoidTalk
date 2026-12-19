@@ -4,7 +4,7 @@
 #
 # Usage (Git Bash, WSL, macOS/Linux or Google Cloud Shell):
 #   cd backend
-#   ./deploy.sh                # full deploy
+#   ./deploy.sh                # full deploy (run turn/deploy-turn.sh once for the call relay)
 #   SKIP_SETUP=1 ./deploy.sh   # code-only redeploy (skip APIs/IAM/triggers)
 #
 # Override any of these with env vars:
@@ -17,8 +17,8 @@ PROJECT_ID="${PROJECT_ID:?Set PROJECT_ID or create .firebaserc (see .firebaserc.
 # The backend runs in Europe too, so user data stays in the EU.
 REGION="${REGION:-europe-west1}"                      # Cloud Run region (must match firebase.json)
 FIRESTORE_LOCATION="${FIRESTORE_LOCATION:-eur3}"      # your Firestore location — do not change
-ZEGO_APP_ID="${ZEGO_APP_ID:?Set ZEGO_APP_ID to your ZEGOCLOUD AppID, e.g. ZEGO_APP_ID=123456789 ./deploy.sh}"
-ZEGO_SECRET_NAME="zego-server-secret"
+TURN_SECRET_NAME="turn-secret"                        # shared by the API and the TURN relay VM
+TURN_IP_NAME="voidtalk-turn-ip"                       # static IP created by turn/deploy-turn.sh
 REPO="${REPO:-voidtalk}"
 IMAGE="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/backend:$(date +%Y%m%d-%H%M%S)"
 SA_NAME="voidtalk-backend"
@@ -55,14 +55,31 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
       --member="serviceAccount:${SA}" --role="$role" --condition=None >/dev/null
   done
 
-  echo "▶ ZEGOCLOUD ServerSecret → Secret Manager (never in frontend code)"
-  if ! gcloud secrets describe "$ZEGO_SECRET_NAME" >/dev/null 2>&1; then
-    read -rsp "Paste your ZEGOCLOUD ServerSecret (input hidden): " ZEGO_SECRET; echo
-    printf '%s' "$ZEGO_SECRET" | gcloud secrets create "$ZEGO_SECRET_NAME" --data-file=- --replication-policy=automatic
-    unset ZEGO_SECRET
-  fi
-  gcloud secrets add-iam-policy-binding "$ZEGO_SECRET_NAME" \
-    --member="serviceAccount:${SA}" --role=roles/secretmanager.secretAccessor >/dev/null
+  echo "▶ Firestore TTL: call documents delete themselves after a day (expireAt)"
+  for group in calls peers signals; do
+    gcloud firestore fields ttls update expireAt --collection-group="$group" --enable-ttl --async >/dev/null 2>&1 \
+      || echo "  (TTL for $group already set or still being created)"
+  done
+fi
+
+# The TURN shared secret is random and never typed in or shown: the API signs
+# short-lived relay credentials with it, the relay VM checks them.
+if ! gcloud secrets describe "$TURN_SECRET_NAME" >/dev/null 2>&1; then
+  echo "▶ Creating the TURN secret in Secret Manager"
+  head -c 32 /dev/urandom | base64 | tr -d '\n' | gcloud secrets create "$TURN_SECRET_NAME" --data-file=- --replication-policy=automatic
+fi
+gcloud secrets add-iam-policy-binding "$TURN_SECRET_NAME" \
+  --member="serviceAccount:${SA}" --role=roles/secretmanager.secretAccessor >/dev/null
+
+# Calls use our own relay once turn/deploy-turn.sh has created it; until then a public STUN server.
+TURN_IP="${TURN_IP:-$(gcloud compute addresses describe "$TURN_IP_NAME" --region "$REGION" --format='value(address)' 2>/dev/null || true)}"
+if [[ -n "$TURN_IP" ]]; then
+  # gcloud gets "@" as the separator below, so the URL lists can contain commas.
+  CALL_ENV="TURN_URLS=turn:${TURN_IP}:3478?transport=udp,turn:${TURN_IP}:3478?transport=tcp@STUN_URLS=stun:${TURN_IP}:3478"
+  echo "▶ Calls will use the TURN relay at ${TURN_IP}"
+else
+  CALL_ENV="TURN_URLS="
+  echo "▶ No TURN relay yet (run turn/deploy-turn.sh): calls use a public STUN server"
 fi
 
 echo "▶ Building image with Cloud Build: $IMAGE"
@@ -70,8 +87,9 @@ gcloud builds submit --tag "$IMAGE" .
 
 echo "▶ Deploying $API_SERVICE (public, behind Firebase Hosting /api/**)"
 gcloud run deploy "$API_SERVICE" --image "$IMAGE" --region "$REGION" \
-  --service-account "$SA" --set-env-vars "SERVICE_ROLE=api,GOOGLE_CLOUD_PROJECT=${PROJECT_ID},ZEGO_APP_ID=${ZEGO_APP_ID}" \
-  --set-secrets "ZEGO_SERVER_SECRET=${ZEGO_SECRET_NAME}:latest" \
+  --service-account "$SA" \
+  --set-env-vars "^@^SERVICE_ROLE=api@GOOGLE_CLOUD_PROJECT=${PROJECT_ID}@${CALL_ENV}" \
+  --set-secrets "TURN_SECRET=${TURN_SECRET_NAME}:latest" \
   --allow-unauthenticated --memory 256Mi --cpu 1 --min-instances 0 --max-instances 5
 
 echo "▶ Deploying $EVENTS_SERVICE (private, Eventarc only)"
@@ -107,4 +125,4 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
   create_trigger voidtalk-message-created 'chats/{chatId}/messages/{messageId}'  /events/message-created
 fi
 
-echo "✔ Backend deployed. Now run from the project root:  firebase deploy --only hosting,firestore:rules"
+echo "✔ Backend deployed. Now run from the project root:  firebase deploy --only hosting,firestore:rules,storage"

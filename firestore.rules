@@ -200,16 +200,69 @@ service cloud.firestore {
       }
     }
 
-    // ── Calls (signalling) ───────────────────────────────────────────────────
+    // ── Calls ────────────────────────────────────────────────────────────────
+    // calls/{callId}: who may join a call and its status. The media and the
+    // signalling (SDP, ICE) are end-to-end encrypted between the participants;
+    // the server only sees who is calling whom.
+    //   members  everyone allowed in the call (a subset of the chat's participants)
+    //   joined   who is in it right now (each person adds/removes only themself)
     match /calls/{callId} {
-      function isPartyTo(data) {
-        return signedIn() && (data.callerId == me() || data.calleeId == me());
+      function callPath() { return /databases/$(database)/documents/calls/$(callId); }
+      function chatOf(data) { return get(/databases/$(database)/documents/chats/$(data.chatId)).data; }
+      function isMember(data) {
+        return signedIn() && (me() in data.get('members', [])
+          // calls created before members existed
+          || data.get('callerId', '') == me() || data.get('calleeId', '') == me());
       }
-      allow read: if isPartyTo(resource.data);
-      allow create: if signedIn() && notBanned() && request.resource.data.callerId == me();
-      allow update: if isPartyTo(resource.data)
-        && !changedKeys().hasAny(['callerId', 'calleeId']);
-      allow delete: if isPartyTo(resource.data);
+      function validNewCall(d) {
+        return d.type == 'call' && d.callerId == me()
+          && d.chatId is string
+          && d.members is list && d.members.size() >= 2 && d.members.size() <= 50
+          && me() in d.members
+          && d.members.toSet().hasOnly(chatOf(d).participants)
+          && d.callType in ['audio', 'video']
+          && d.joined is list && d.joined.toSet().hasOnly([me()])
+          && ((d.isGroup == true && d.status == 'connected' && chatOf(d).get('type', 'direct') == 'group')
+              || (d.isGroup == false && d.status == 'ringing' && d.members.size() == 2
+                  && d.calleeId in d.members && d.calleeId != me()));
+      }
+
+      // Written in the plainest form so Firestore can prove the client's
+      // `where('members', 'array-contains', uid)` query against it.
+      allow read: if signedIn() && me() in resource.data.members;
+      allow create: if signedIn() && notBanned() && validNewCall(request.resource.data);
+      allow update: if isMember(resource.data) && notBanned()
+        && !changedKeys().hasAny(['type', 'callerId', 'calleeId', 'members', 'chatId', 'isGroup',
+                                  'callType', 'startedAt', 'createdAt'])
+        && request.resource.data.status in ['ringing', 'connected', 'ended', 'declined', 'busy', 'missed', 'canceled']
+        && (!('joined' in changedKeys()) || (onlySelfToggled('joined') && request.resource.data.joined.size() <= 8));
+      allow delete: if isMember(resource.data);
+
+      // Who is connected right now. Each person writes only their own entry.
+      match /peers/{uid} {
+        allow read: if signedIn() && me() in get(callPath()).data.get('members', []);
+        allow create, update: if signedIn() && notBanned() && uid == me()
+          && me() in get(callPath()).data.get('members', [])
+          && request.resource.data.uid == me()
+          && request.resource.data.keys().hasOnly(['uid', 'session', 'joinedAt', 'heartbeat', 'expireAt']);
+        allow delete: if signedIn() && uid == me();
+      }
+
+      // One encrypted signalling message to one participant (SDP/ICE in `ct`).
+      match /signals/{signalId} {
+        allow create: if signedIn() && notBanned()
+          && request.resource.data.from == me()
+          && request.resource.data.to is string && request.resource.data.to != me()
+          && me() in get(callPath()).data.get('members', [])
+          && request.resource.data.to in get(callPath()).data.get('members', [])
+          && request.resource.data.ct is string && request.resource.data.ct.size() <= 65536
+          && request.resource.data.keys().hasOnly(['from', 'to', 'ct', 'at', 'expireAt']);
+        // Two separate statements (not one OR) so the `where('to', '==', uid)`
+        // query is provable.
+        allow read, delete: if signedIn() && resource.data.to == me();
+        allow read, delete: if signedIn() && resource.data.from == me();
+        allow update: if false;
+      }
     }
 
     // ── Stories (published by admins) ────────────────────────────────────────
